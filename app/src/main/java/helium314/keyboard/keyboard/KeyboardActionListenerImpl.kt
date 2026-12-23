@@ -696,10 +696,28 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
         val currentEnd = connection.expectedSelectionEnd
         if (deleteSwipeInitialEnd == -1 || deleteSwipeInitialEnd != currentEnd) {
             val prevInitialEnd = deleteSwipeInitialEnd
-            deleteSwipeInitialEnd = currentEnd
-            val textBefore = connection.getTextBeforeCursor(2000, 0)?.toString() ?: ""
+            val rawTextBefore = connection.getTextBeforeCursor(DELETE_SWIPE_LOOKBACK_CHARS, 0)
+            val textBefore = rawTextBefore?.toString() ?: ""
+            var baseStart = connection.expectedSelectionStart
+            var initialEnd = currentEnd
+            // Reconcile drifted expected selection offsets (e.g. after a silent web-editor DOM shrink)
+            // so setSelection never sends an out-of-bounds end index that GeckoView silently ignores.
+            // Guarded to preserve >2000-char editors, TYPE_NULL terminals, passwords, and pre-existing selections.
+            if (rawTextBefore != null
+                && rawTextBefore.length < DELETE_SWIPE_LOOKBACK_CHARS
+                && isTextField()
+                && !settings.current.mInputAttributes.mIsPasswordField
+                && (rawTextBefore.length > baseStart || currentEnd < DELETE_SWIPE_LOOKBACK_CHARS)
+            ) {
+                val selectedLen = if (connection.hasSelection()) connection.getSelectedText(0)?.length ?: 0 else 0
+                baseStart = rawTextBefore.length
+                initialEnd = baseStart + selectedLen
+                if (baseStart != connection.expectedSelectionStart || initialEnd != currentEnd) {
+                    connection.syncExpectedSelection(baseStart, initialEnd)
+                }
+            }
+            deleteSwipeInitialEnd = initialEnd
             deleteSwipeInitialText = textBefore
-            val baseStart = connection.expectedSelectionStart
             deleteSwipeWordBoundaries = getWordBoundariesBackwards(textBefore, baseStart)
             deleteSwipeLineBoundaries = getLineBoundariesBackwards(textBefore, baseStart)
             deleteSwipeWordIndex = 0
@@ -1519,6 +1537,7 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
 
 
     companion object {
+        private const val DELETE_SWIPE_LOOKBACK_CHARS = 2000
         private const val TEXT_EDGE_LOOKUP = 64
 
         /**

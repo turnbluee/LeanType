@@ -126,7 +126,7 @@ class InputLogic(
     private var mDeletedSwipe: DeletedSwipe? = null
     private var mIsProcessingSelectionUpdate = false
     private var mIsRecoveringComposingSpan = false
-    private var mLastSpanReclaimTime = 0L
+    private var mLastSpanReclaimTime = -120L
 
     private var mAutoCommitSequenceNumber = 1
     private var mTextBeforeProofread: String? = null
@@ -295,27 +295,41 @@ class InputLogic(
             mDeletedSwipe = null
 
             val isWeb = InputTypeUtils.isWebEditor(getCurrentInputEditorInfo())
+            val needsLookup = settingsValues.needsToLookupSuggestions()
             var webReclaimAttempted = false
             var webReclaimSucceeded: Boolean? = null
             var webReclaimResetTriggered = false
-            if (isWeb && mWordComposer.isComposingWord() && composingSpanStart == -1 && composingSpanEnd == -1) {
+            if (isWeb && needsLookup && mWordComposer.isComposingWord() && composingSpanStart == -1 && composingSpanEnd == -1) {
                 // The web editor / contenteditable JS destroyed our composing span in the DOM.
-                // Reclaim the region if possible; otherwise reset composing state to prevent duplicate characters.
+                // Reclaim the region if the exact composing word is still immediately before the cursor;
+                // otherwise reset composing state to prevent duplicate characters.
                 val now = SystemClock.uptimeMillis()
-                val wordLength = mWordComposer.size()
-                val canAttempt = !mIsRecoveringComposingSpan && now - mLastSpanReclaimTime >= 120L && wordLength > 0 && newSelStart >= wordLength
+                val typedWord = mWordComposer.getTypedWord()
+                val wordLength = typedWord.length
+                val canAttempt = !mIsRecoveringComposingSpan
+                    && now - mLastSpanReclaimTime >= 120L
+                    && wordLength > 0
+                    && newSelStart == newSelEnd
+                    && newSelStart >= wordLength
+                    && mConnection.sameAsTextBeforeCursor(typedWord)
                 webReclaimAttempted = canAttempt
                 val reclaimed = if (canAttempt) {
                     mIsRecoveringComposingSpan = true
                     mLastSpanReclaimTime = now
                     try {
+                        // Sync expected selection to newSelStart BEFORE setComposingRegion so
+                        // RichInputConnection computes offsets against the editor's actual cursor,
+                        // and do not reset caches afterward (which would wipe mComposingText).
+                        mConnection.resetCachesUponCursorMoveAndReturnSuccess(newSelStart, newSelEnd, false)
                         mConnection.setComposingRegion(newSelStart - wordLength, newSelStart)
                     } finally {
                         mIsRecoveringComposingSpan = false
                     }
                 } else false
                 webReclaimSucceeded = reclaimed
-                if (!reclaimed) {
+                if (reclaimed) {
+                    mWordComposer.setCursorPositionWithinWord(mWordComposer.size())
+                } else {
                     webReclaimResetTriggered = true
                     resetEntireInputState(newSelStart, newSelEnd, false)
                 }
@@ -335,8 +349,7 @@ class InputLogic(
             val selectionChangedOrSafeToReset = (oldSelStart != newSelStart || oldSelEnd != newSelEnd) || !mWordComposer.isComposingWord()
             val hasOrHadSelection = (oldSelStart != oldSelEnd || newSelStart != newSelEnd)
             val moveAmount = newSelStart - oldSelStart
-            val needsLookup = settingsValues.needsToLookupSuggestions()
-            val movedInsideWord = if (!hasOrHadSelection && needsLookup && selectionChangedOrSafeToReset) {
+            val movedInsideWord = if (webReclaimSucceeded != true && !webReclaimResetTriggered && !hasOrHadSelection && needsLookup && selectionChangedOrSafeToReset) {
                 mWordComposer.moveCursorByAndReturnIfInsideComposingWord(moveAmount)
             } else {
                 null
@@ -344,10 +357,15 @@ class InputLogic(
 
             val decision: String
             val reason: String
-            if (hasOrHadSelection || !needsLookup || (selectionChangedOrSafeToReset && movedInsideWord == false)) {
+            if (webReclaimSucceeded == true) {
+                decision = "KEEP_COMPOSING_WEB_RECLAIMED"
+                reason = "web_composing_span_reclaimed"
+            } else if (webReclaimResetTriggered) {
+                decision = "RESET_ENTIRE_STATE"
+                reason = "web_composing_span_lost_reclaim_failed"
+            } else if (hasOrHadSelection || !needsLookup || (selectionChangedOrSafeToReset && movedInsideWord == false)) {
                 decision = "RESET_ENTIRE_STATE"
                 reason = when {
-                    webReclaimResetTriggered -> "web_composing_span_lost_reclaim_failed"
                     hasOrHadSelection -> "has_or_had_selection"
                     !needsLookup -> "needs_to_lookup_suggestions_false"
                     else -> "cursor_outside_composing_word(moveAmount=$moveAmount)"
@@ -355,7 +373,7 @@ class InputLogic(
                 resetEntireInputState(newSelStart, newSelEnd, false)
             } else {
                 decision = "KEEP_COMPOSING_RESET_CACHES"
-                reason = if (webReclaimSucceeded == true) "web_composing_span_reclaimed" else "inside_composing_or_unchanged"
+                reason = "inside_composing_or_unchanged"
                 mConnection.resetCachesUponCursorMoveAndReturnSuccess(newSelStart, newSelEnd, false)
             }
 
@@ -386,7 +404,7 @@ class InputLogic(
             }
 
             mRecapitalizeStatus.enable()
-            if (!mLatinIME.isCursorGestureActive) {
+            if (!mLatinIME.isCursorGestureActive && webReclaimSucceeded != true) {
                 if (kotlin.math.abs(newSelStart - oldSelStart) > Constants.EDITOR_CONTENTS_CACHE_SIZE || mConnection.hasRecentLargeCommit()) {
                     mSuggestionStripViewAccessor.setNeutralSuggestionStrip()
                 } else {
@@ -2134,6 +2152,19 @@ class InputLogic(
             if (useDeleteSelection) {
                 mConnection.deleteSelection()
             } else {
+                // When delete-swipe falls back to KEYCODE_DEL because getSelectedText(0) returned null/empty
+                // (editor ignored or dropped the swipe selection), avoid letting sendKeyEvent collapse
+                // mExpectedSel from [start, end] to [start, start] when the editor will actually delete 1 char from end.
+                if (mDeletingSwipedSelection
+                    && selection.isNullOrEmpty()
+                    && mConnection.hasSelection()
+                    && !inputTransaction.settingsValues.mInputAttributes.mIsPasswordField
+                ) {
+                    val end = mConnection.expectedSelectionEnd
+                    if (end >= 0) {
+                        mConnection.syncExpectedSelection(end, end)
+                    }
+                }
                 sendDownUpKeyEvent(KeyEvent.KEYCODE_DEL)
             }
             StatsUtils.onBackspaceSelectedText(numCharsDeleted)
@@ -3664,8 +3695,24 @@ class InputLogic(
             startTimeMillis = System.currentTimeMillis()
         }
         val diagActive = ImeDiagnosticsRecorder.isRecording
+        // In web editors (e.g. Firefox/GeckoView + ProseMirror lists), re-committing an unchanged composing
+        // word via commitText over a setComposingRegion range at offset 0 of an <li> unwraps the list item.
+        // Finishing the active composition cleanly preserves DOM list structure while keeping identical text.
+        val canFinishUnchangedWebComposition = InputTypeUtils.isWebEditor(getCurrentInputEditorInfo())
+            && mWordComposer.isComposingWord()
+            && !mWordComposer.isCursorFrontOrMiddleOfComposingWord()
+            && !mConnection.hasSelection()
+            && mConnection.hasComposingText()
+            && mConnection.composingTextEquals(chosenWord)
+            && chosenWord == mWordComposer.getTypedWord()
+            && !mIsAutoCorrectionIndicatorOn
+
         var usedResumedSelection = false
-        if (mWordComposer.isResumed() && mResumedWordStart >= 0 && mResumedWordEnd > mResumedWordStart) {
+        if (!canFinishUnchangedWebComposition
+            && mWordComposer.isResumed()
+            && mResumedWordStart >= 0
+            && mResumedWordEnd > mResumedWordStart
+        ) {
             if (!mConnection.hasComposingText() || AppQuirksManager.shouldUseSelectionForWordReplacement(mLatinIME.currentInputEditorInfo?.packageName)) {
                 usedResumedSelection = true
                 mConnection.finishComposingText()
@@ -3683,12 +3730,17 @@ class InputLogic(
                     "isResumed" to mWordComposer.isResumed(),
                     "resumedRange" to "[$mResumedWordStart,$mResumedWordEnd]",
                     "usedResumedSelection" to usedResumedSelection,
+                    "finishUnchangedWeb" to canFinishUnchangedWebComposition,
                     "wasBatchMode" to mWordComposer.isBatchMode()
                 ),
                 stateBefore = captureInternalStateSnapshot()
             )
         }
-        mConnection.commitText(chosenWordWithSuggestions, 1)
+        if (canFinishUnchangedWebComposition) {
+            mConnection.finishComposingText()
+        } else {
+            mConnection.commitText(chosenWordWithSuggestions, 1)
+        }
         mResumedWordStart = -1
         mResumedWordEnd = -1
         if (DebugFlags.DEBUG_ENABLED) {

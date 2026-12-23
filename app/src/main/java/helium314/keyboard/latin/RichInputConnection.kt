@@ -80,6 +80,9 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
     private var mPendingInFlightDeletions = 0
     // cursor start the editor last reported, to see how far it lags behind what we sent
     private var mReportedSelStart = INVALID_CURSOR_POSITION
+    // True right after setComposingText(..., 1) in a web editor while awaiting its selection callback
+    // (guards against GeckoView/contenteditable transient +1 caret overshoot past composingSpanEnd).
+    private var mExpectingWebComposingSelectionUpdate = false
 
     private val mTempObjectForCommitText = SpannableStringBuilder()
 
@@ -122,7 +125,17 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         mIsActive = true
         mPendingInFlightDeletions = 0
         mReportedSelStart = INVALID_CURSOR_POSITION
+        mExpectingWebComposingSelectionUpdate = false
         mIC = refreshInputConnection()
+    }
+
+    /** Synchronizes expected selection offsets directly (e.g., when clamping a drifted anchor). */
+    fun syncExpectedSelection(start: Int, end: Int) {
+        if (start < 0 || end < start) return
+        mExpectedSelStart = start
+        mExpectedSelEnd = end
+        mPendingInFlightDeletions = 0
+        mExpectingWebComposingSelectionUpdate = false
     }
 
     /** Called for every selection update from the editor, before it is compared with the expected one. */
@@ -158,6 +171,7 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         mNestLevel = 0
         mPendingInFlightDeletions = 0
         mReportedSelStart = INVALID_CURSOR_POSITION
+        mExpectingWebComposingSelectionUpdate = false
     }
 
     private fun checkConsistencyForDebug() {
@@ -330,6 +344,7 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         }
 
         mComposingText.setLength(0)
+        mExpectingWebComposingSelectionUpdate = false
 
         // If a large commit recently happened and the cursor matches our expected position,
         // we already hold the tail in our committed cache. Avoid a synchronous Binder IPC query
@@ -485,6 +500,8 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
 
         mCommittedTextBeforeComposingText.append(mComposingText)
         mComposingText.setLength(0)
+        mPendingInFlightDeletions = 0
+        mExpectingWebComposingSelectionUpdate = false
 
         var icResult: Boolean? = null
         val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
@@ -493,6 +510,10 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
                 icResult = mIC?.finishComposingText()
             } catch (e: Exception) {
                 Log.w(TAG, "finishComposingText threw in host app", e)
+            }
+            if (InputTypeUtils.isWebEditor(mParent.currentInputEditorInfo)) {
+                // Keep web-editor committed cache invalidation symmetric with commitText().
+                mCommittedTextBeforeComposingText.setLength(0)
             }
         }
         if (diagActive) {
@@ -523,6 +544,7 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         }
 
         mPendingInFlightDeletions = 0
+        mExpectingWebComposingSelectionUpdate = false
 
         // Chromium turns a one-character commitText into a synthetic key press that is inserted
         // next to an active composition instead of replacing it ("a" + space -> "aa ").
@@ -698,6 +720,7 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
             mExpectedSelStart = newText.length
             mExpectedSelEnd = newText.length
             mPendingInFlightDeletions = 0
+            mExpectingWebComposingSelectionUpdate = false
         } finally {
             endBatchEdit()
         }
@@ -1137,6 +1160,7 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
 
         val remainingChars = mComposingText.length - beforeLength
         mPendingInFlightDeletions = minOf(mPendingInFlightDeletions + beforeLength, 32)
+        mExpectingWebComposingSelectionUpdate = false
 
         if (remainingChars >= 0) {
             mComposingText.setLength(remainingChars)
@@ -1200,6 +1224,7 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         if (safeBefore > 0) {
             mPendingInFlightDeletions = minOf(mPendingInFlightDeletions + safeBefore, 32)
         }
+        mExpectingWebComposingSelectionUpdate = false
 
         if (remainingChars >= 0) {
             mComposingText.setLength(remainingChars)
@@ -1273,6 +1298,7 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         if (DEBUG_BATCH_NESTING) checkBatchEdit()
         mExpectedSelEnd = mExpectedSelStart
         mComposingText.setLength(0)
+        mExpectingWebComposingSelectionUpdate = false
         if (!isConnected()) {
             if (diagActive) {
                 ImeDiagnosticsRecorder.recordEvent(
@@ -1318,6 +1344,7 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         }
 
         if (keyEvent.action == KeyEvent.ACTION_DOWN) {
+            mExpectingWebComposingSelectionUpdate = false
             if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug()
 
             when (keyEvent.keyCode) {
@@ -1446,6 +1473,7 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         val safeIndex = indexOfStartOfComposingText.coerceIn(0, textBeforeCursor.length)
         mCommittedTextBeforeComposingText.setLength(0)
         mComposingText.setLength(0)
+        mExpectingWebComposingSelectionUpdate = false
 
         mComposingText.append(
             textBeforeCursor.subSequence(safeIndex, textBeforeCursor.length)
@@ -1522,6 +1550,7 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
 
         mComposingText.setLength(0)
         mComposingText.append(text)
+        mExpectingWebComposingSelectionUpdate = false
 
         val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
         var icResult: Boolean? = null
@@ -1549,6 +1578,13 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
                 }
                 return false
             }
+        }
+        if (icResult == true
+            && text.isNotEmpty()
+            && newCursorPosition == 1
+            && InputTypeUtils.isWebEditor(mParent.currentInputEditorInfo)
+        ) {
+            mExpectingWebComposingSelectionUpdate = true
         }
         if (diagActive) {
             ImeDiagnosticsRecorder.recordEvent(
@@ -1600,6 +1636,7 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
             mExpectedSelStart = start
             mExpectedSelEnd = end
         }
+        mExpectingWebComposingSelectionUpdate = false
 
         val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
         var icResult: Boolean? = null
@@ -1788,6 +1825,7 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         mExpectedSelStart += text.length - mComposingText.length
         mExpectedSelEnd = mExpectedSelStart
         mComposingText.setLength(0)
+        mExpectingWebComposingSelectionUpdate = false
 
         if (isConnected()) {
             try {
@@ -1996,12 +2034,42 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
 
         if (mExpectedSelStart == newSelStart && mExpectedSelEnd == newSelEnd) {
             mPendingInFlightDeletions = 0
+            mExpectingWebComposingSelectionUpdate = false
             if (composingSpanStart >= 0 && composingSpanEnd >= 0) {
                 if (composingSpanEnd - composingSpanStart < mComposingText.length) {
                     return recordBelated("exact_match_but_composing_shorter", false)
                 }
             }
             return recordBelated("exact_match", true)
+        }
+
+        // Firefox/GeckoView + ProseMirror contenteditable transiently reports newSel == composingSpanEnd + 1
+        // (past a trailing <br>/sentinel node) for ~1 ms right after setComposingText, while keeping composingSpan
+        // intact, and then immediately settles back to composingSpanEnd. Reconcile expected selection to
+        // composingSpanEnd instead of letting InputLogic reset WordComposer and lose batch mode.
+        if (mExpectingWebComposingSelectionUpdate
+            && mComposingText.isNotEmpty()
+            && InputTypeUtils.isWebEditor(mParent.currentInputEditorInfo)
+            && newSelStart == newSelEnd
+            && composingSpanStart >= 0
+            && composingSpanEnd > composingSpanStart
+            && composingSpanEnd - composingSpanStart == mComposingText.length
+            && oldSelStart < composingSpanEnd
+        ) {
+            if (newSelStart == composingSpanEnd + 1) {
+                mExpectedSelStart = composingSpanEnd
+                mExpectedSelEnd = composingSpanEnd
+                mPendingInFlightDeletions = 0
+                mExpectingWebComposingSelectionUpdate = false
+                return recordBelated("web_composing_overshoot", true)
+            }
+            if (newSelStart == composingSpanEnd && oldSelStart == composingSpanStart) {
+                mExpectedSelStart = composingSpanEnd
+                mExpectedSelEnd = composingSpanEnd
+                mPendingInFlightDeletions = 0
+                mExpectingWebComposingSelectionUpdate = false
+                return recordBelated("web_composing_reconciled", true)
+            }
         }
 
         // a slow editor reports an earlier step of the running delete swipe, which only moves the selection start
@@ -2203,6 +2271,8 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
 
     val composingTextLength: Int
         get() = mComposingText.length
+
+    fun composingTextEquals(text: CharSequence): Boolean = TextUtils.equals(mComposingText, text)
 
     val committedCacheLength: Int
         get() = mCommittedTextBeforeComposingText.length
