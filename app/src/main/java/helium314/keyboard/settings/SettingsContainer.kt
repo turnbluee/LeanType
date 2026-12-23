@@ -235,6 +235,7 @@ object SettingsWithoutKey {
     const val REMEMBER_FLOATING_KEYBOARD = "remember_floating_keyboard"
     const val FLOATING_KEYBOARD_LANDSCAPE = "floating_keyboard_landscape"
     const val DEBUG_SETTINGS = "screen_debug"
+    const val IME_DIAGNOSTICS = "screen_ime_diagnostics"
     const val LOAD_GESTURE_LIB = "load_gesture_library"
     const val BACKGROUND_IMAGE = "background_image"
     const val BACKGROUND_IMAGE_LANDSCAPE = "background_image_landscape"

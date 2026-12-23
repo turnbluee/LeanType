@@ -50,7 +50,16 @@ import helium314.keyboard.keyboard.internal.KeyboardIconsSet
 import helium314.keyboard.keyboard.internal.keyboard_parser.floris.KeyCode
 import helium314.keyboard.latin.AudioAndHapticFeedbackManager
 import helium314.keyboard.latin.FloatingKeyboardManager
+import helium314.keyboard.latin.LatinIME
 import helium314.keyboard.latin.RichInputMethodManager
+import helium314.keyboard.latin.diagnostics.ImeDiagnosticsRecorder
+import helium314.keyboard.latin.diagnostics.RecordingUiState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import helium314.keyboard.latin.dictionary.Dictionary
 import helium314.keyboard.latin.R
 import helium314.keyboard.latin.SuggestedWords
@@ -150,6 +159,13 @@ class SuggestionStripView(context: Context, attrs: AttributeSet?, defStyle: Int)
     private val toolbar: ViewGroup = findViewById(R.id.toolbar)
     private val toolbarContainer: View = findViewById(R.id.toolbar_container)
     private val pinnedKeys: ViewGroup = findViewById(R.id.pinned_keys)
+    private val imeDiagnosticsPill: TextView? = findViewById(R.id.ime_diagnostics_pill)
+    private var diagnosticsScope: CoroutineScope? = null
+    private var diagnosticsObserverJob: Job? = null
+    private val diagnosticsPillBg = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = 24f
+    }
     private val suggestionsStrip: ViewGroup = findViewById(R.id.suggestions_strip)
     private val toolbarExpandKey = findViewById<ImageButton>(R.id.suggestions_strip_toolbar_key)
     private var toolbarRow: LinearLayout? = null
@@ -343,6 +359,57 @@ class SuggestionStripView(context: Context, attrs: AttributeSet?, defStyle: Int)
         if (Settings.getValues().mSplitToolbar) {
             updateSplitToolbarState()
         }
+        setupDiagnosticsPill()
+    }
+
+    private fun setupDiagnosticsPill() {
+        val pill = imeDiagnosticsPill ?: return
+        pill.setOnClickListener {
+            val ime = LatinIME.getInstance()
+            ImeDiagnosticsRecorder.toggleRecording(
+                context = context,
+                trigger = "keyboard",
+                editorInfo = ime?.currentInputEditorInfo,
+                extraMetadata = ime?.buildImeDiagnosticsMetadata().orEmpty()
+            )
+            updateDiagnosticsPill(ImeDiagnosticsRecorder.uiState.value)
+        }
+        updateDiagnosticsPill(ImeDiagnosticsRecorder.uiState.value)
+        diagnosticsObserverJob?.cancel()
+        diagnosticsScope?.cancel()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        diagnosticsScope = scope
+        diagnosticsObserverJob = scope.launch {
+            ImeDiagnosticsRecorder.uiState.collect { state ->
+                updateDiagnosticsPill(state)
+            }
+        }
+    }
+
+    private fun updateDiagnosticsPill(state: RecordingUiState) {
+        val pill = imeDiagnosticsPill ?: return
+        if (!state.enabled && !state.recording) {
+            pill.visibility = GONE
+            return
+        }
+        pill.visibility = VISIBLE
+        if (state.recording) {
+            val min = state.remainingSeconds / 60
+            val sec = state.remainingSeconds % 60
+            val timeStr = String.format(Locale.US, "%d:%02d", min, sec)
+            pill.text = when {
+                state.blockedSensitiveField -> resources.getString(R.string.ime_diag_pill_blocked)
+                state.waitingForEditor || !state.currentPackageMatched -> resources.getString(R.string.ime_diag_pill_wait, timeStr)
+                else -> resources.getString(R.string.ime_diag_pill_rec, timeStr)
+            }
+            diagnosticsPillBg.setColor(Color.parseColor("#D32F2F"))
+            pill.setTextColor(Color.WHITE)
+        } else {
+            pill.text = resources.getString(R.string.ime_diag_pill_idle)
+            diagnosticsPillBg.setColor(Color.parseColor("#66555555"))
+            pill.setTextColor(Settings.getValues().mColors.get(ColorType.KEY_TEXT))
+        }
+        pill.background = diagnosticsPillBg
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
@@ -1002,6 +1069,10 @@ class SuggestionStripView(context: Context, attrs: AttributeSet?, defStyle: Int)
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        diagnosticsObserverJob?.cancel()
+        diagnosticsObserverJob = null
+        diagnosticsScope?.cancel()
+        diagnosticsScope = null
         hideLoadingAnimation()
         context.prefs().unregisterOnSharedPreferenceChangeListener(this)
         dismissMoreSuggestionsPanel()

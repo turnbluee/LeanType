@@ -173,6 +173,9 @@ fun SettingsNavHost(
         composable(SettingsDestination.Debug) {
             DebugScreen(onClickBack = ::goBack)
         }
+        composable(SettingsDestination.ImeDiagnostics) {
+            helium314.keyboard.settings.screens.ImeDiagnosticsScreen(onClickBack = ::goBack)
+        }
         composable(SettingsDestination.Appearance) {
             AppearanceScreen(onClickBack = ::goBack)
         }
@@ -280,6 +283,7 @@ object SettingsDestination {
     const val Libraries = "libraries_hub"
     const val AIIntegration = "ai_integration"
     const val Debug = "debug"
+    const val ImeDiagnostics = "ime_diagnostics"
     const val Appearance = "appearance"
     const val AppearanceTheme = "appearance_theme"
     const val AppearanceSize = "appearance_size"

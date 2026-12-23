@@ -89,6 +89,7 @@ fun AdvancedSettingsScreen(
             SettingsWithoutKey.APP_QUIRKS,
             SettingsWithoutKey.BACKGROUND_SERVICES,
             SettingsWithoutKey.BACKUP_RESTORE,
+            SettingsWithoutKey.IME_DIAGNOSTICS,
             if (BuildConfig.DEBUG || prefs.getBoolean(DebugSettings.PREF_SHOW_DEBUG_SETTINGS, Defaults.PREF_SHOW_DEBUG_SETTINGS))
                 SettingsWithoutKey.DEBUG_SETTINGS else null,
             R.string.fine_tune_advanced_title,
@@ -202,6 +203,13 @@ private fun createAdvancedSettings(context: Context) = listOfNotNull(
             name = it.title,
             description = stringResource(R.string.background_services_summary),
             onClick = { SettingsDestination.navigateTo(SettingsDestination.BackgroundServices) }
+        ) { NextScreenIcon() }
+    },
+    Setting(context, SettingsWithoutKey.IME_DIAGNOSTICS, R.string.ime_diag_title) {
+        Preference(
+            name = it.title,
+            description = stringResource(R.string.ime_diag_summary),
+            onClick = { SettingsDestination.navigateTo(SettingsDestination.ImeDiagnostics) }
         ) { NextScreenIcon() }
     },
     Setting(context, SettingsWithoutKey.DEBUG_SETTINGS, R.string.debug_settings_title) {

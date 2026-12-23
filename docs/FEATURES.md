@@ -1273,6 +1273,7 @@ graph LR
   g3 --> n_Advanced["Advanced"]
   n_Advanced --> n_AppQuirks["App Profiles"]
   n_Advanced --> n_BackgroundServices["Background Services"]
+  n_Advanced --> n_ImeDiagnostics["Input Diagnostics"]
   n_Advanced --> n_Debug["Debug settings"]
   n_Advanced --> n_CustomAIKeys["Custom AI Keys"]
   g3 --> n_Updates["Updates"]
@@ -1422,9 +1423,9 @@ graph LR
 
 </details>
 - **Settings → Plugins → Storage & Cache**
-<details><summary><b>Settings → Advanced</b> (23)</summary>
+<details><summary><b>Settings → Advanced</b> (24)</summary>
 
-- Force incognito mode, App Profiles, Background Services, Backup and restore, Enable debug settings, Debug settings
+- Force incognito mode, App Profiles, Background Services, Backup and restore, Input Diagnostics, Enable debug settings, Debug settings
 - **Physical keyboards and experimental**: Physical keyboard layout, Hold physical keys for popup characters, Emoji for physical keyboard, Physical keyboard suggestion shortcuts, Override Emoji version, URL detection
 - Downloading…, Top-K, Top-P, Translation source language, Translation target language, Offline AI Plugin, System Instruction, Translate System Instruction, Temperature, Top-P (Nucleus Sampling), Min-P
 
@@ -1439,6 +1440,7 @@ graph LR
 - Spell Checker Service, Clipboard Listener, App Launcher Sync
 
 </details>
+- **Settings → Advanced → Input Diagnostics**
 <details><summary><b>Settings → Advanced → Debug settings</b> (5)</summary>
 
 - Enable debug settings, Debug Mode, Show suggestion infos, Force non-distinct multitouch, Show slide indicator
