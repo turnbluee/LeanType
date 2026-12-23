@@ -37,6 +37,7 @@ import helium314.keyboard.latin.common.combiningRange
 import helium314.keyboard.latin.common.loopOverCodePoints
 import helium314.keyboard.latin.common.loopOverCodePointsBackwards
 import helium314.keyboard.latin.define.ProductionFlags
+import helium314.keyboard.latin.diagnostics.ImeDiagnosticsRecorder
 import helium314.keyboard.latin.inputlogic.InputLogic
 import helium314.keyboard.latin.settings.Defaults
 import helium314.keyboard.latin.settings.Settings
@@ -658,6 +659,7 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
     private var deleteSwipeLineIndex = 0
     private var deleteSwipeCharOffset = 0
     private var deleteSwipeStepCount = 0
+    private var deleteSwipeDiagGestureId = 0
 
     // Exact visual lines (Android 14+): the editor is asked once per swipe, asynchronously, where its lines
     // break. Until the answer arrives vertical movement is held back (and applied afterwards); if there is no answer
@@ -689,9 +691,11 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
             keyboardSwitcher.onGifMoveDeletePointer(stepsX, stepsY)
             return
         }
+        val diagActive = ImeDiagnosticsRecorder.isRecording
         inputLogic.finishInput()
         val currentEnd = connection.expectedSelectionEnd
         if (deleteSwipeInitialEnd == -1 || deleteSwipeInitialEnd != currentEnd) {
+            val prevInitialEnd = deleteSwipeInitialEnd
             deleteSwipeInitialEnd = currentEnd
             val textBefore = connection.getTextBeforeCursor(2000, 0)?.toString() ?: ""
             deleteSwipeInitialText = textBefore
@@ -703,6 +707,27 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
             deleteSwipeCharOffset = 0
             deleteSwipeStepCount = 0
             resetDeleteSwipeExactLines()
+            if (diagActive) {
+                val actionId = ImeDiagnosticsRecorder.beginAction(
+                    source = "DELETE_SWIPE",
+                    type = if (prevInitialEnd == -1) "DELETE_SWIPE_START" else "DELETE_SWIPE_REANCHOR",
+                    params = mapOf(
+                        "prevInitialEnd" to prevInitialEnd,
+                        "initialEnd" to deleteSwipeInitialEnd,
+                        "baseStart" to baseStart,
+                        "wordByWord" to settings.current.mDeleteSwipeWordByWord,
+                        "wordBoundariesCount" to deleteSwipeWordBoundaries.size,
+                        "wordBoundariesHead" to deleteSwipeWordBoundaries.take(6).toString(),
+                        "lineBoundariesCount" to deleteSwipeLineBoundaries.size,
+                        "textBefore" to ImeDiagnosticsRecorder.textSummary(textBefore)
+                    ),
+                    state = inputLogic.captureInternalStateSnapshot(),
+                    gestureId = if (prevInitialEnd == -1) null else deleteSwipeDiagGestureId.takeIf { it > 0 }
+                )
+                if (prevInitialEnd == -1 || deleteSwipeDiagGestureId == 0) {
+                    deleteSwipeDiagGestureId = actionId
+                }
+            }
         }
         connection.swipeSelectionEnd = deleteSwipeInitialEnd
 
@@ -930,7 +955,24 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
                 performHapticFeedback(HapticEvent.GESTURE_MOVE)
             }
             deleteSwipeCurrentStart = finalStart
-            connection.setSelection(finalStart, deleteSwipeInitialEnd)
+            val setSelOk = connection.setSelection(finalStart, deleteSwipeInitialEnd)
+            if (ImeDiagnosticsRecorder.isRecording) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "DELETE_SWIPE",
+                    type = "DELETE_SWIPE_MOVE",
+                    params = mapOf(
+                        "mode" to "chars",
+                        "stepsX" to stepsX,
+                        "stepsY" to stepsY,
+                        "lineIndex" to deleteSwipeLineIndex,
+                        "charOffset" to deleteSwipeCharOffset,
+                        "requestedSel" to "[$finalStart,$deleteSwipeInitialEnd]",
+                        "setSelectionOk" to setSelOk
+                    ),
+                    stateAfter = inputLogic.captureInternalStateSnapshot(),
+                    gestureId = deleteSwipeDiagGestureId.takeIf { it > 0 }
+                )
+            }
         }
     }
 
@@ -1014,7 +1056,24 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
                 performHapticFeedback(HapticEvent.GESTURE_MOVE)
             }
             deleteSwipeCurrentStart = finalStart.coerceAtMost(deleteSwipeInitialEnd)
-            connection.setSelection(deleteSwipeCurrentStart, deleteSwipeInitialEnd)
+            val setSelOk = connection.setSelection(deleteSwipeCurrentStart, deleteSwipeInitialEnd)
+            if (ImeDiagnosticsRecorder.isRecording) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "DELETE_SWIPE",
+                    type = "DELETE_SWIPE_MOVE",
+                    params = mapOf(
+                        "mode" to "words",
+                        "stepsX" to stepsX,
+                        "stepsY" to stepsY,
+                        "lineIndex" to deleteSwipeLineIndex,
+                        "wordIndex" to deleteSwipeWordIndex,
+                        "requestedSel" to "[$deleteSwipeCurrentStart,$deleteSwipeInitialEnd]",
+                        "setSelectionOk" to setSelOk
+                    ),
+                    stateAfter = inputLogic.captureInternalStateSnapshot(),
+                    gestureId = deleteSwipeDiagGestureId.takeIf { it > 0 }
+                )
+            }
         }
     }
 
@@ -1042,6 +1101,12 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
             keyboardSwitcher.onGifUpWithDeletePointerActive()
             return
         }
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val stateBefore = if (diagActive) inputLogic.captureInternalStateSnapshot() else null
+        val prevInitialEnd = deleteSwipeInitialEnd
+        val prevCurrentStart = deleteSwipeCurrentStart
+        val prevStepCount = deleteSwipeStepCount
+        val gestureId = deleteSwipeDiagGestureId.takeIf { it > 0 }
         deleteSwipeInitialText = ""
         deleteSwipeInitialEnd = -1
         deleteSwipeWordBoundaries = emptyList()
@@ -1050,14 +1115,53 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
         deleteSwipeLineIndex = 0
         deleteSwipeCharOffset = 0
         deleteSwipeStepCount = 0
+        deleteSwipeDiagGestureId = 0
         resetDeleteSwipeExactLines()
         connection.swipeSelectionEnd = -1
-        if (!connection.hasSelection()) return
+        val hasSel = connection.hasSelection()
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "DELETE_SWIPE",
+                type = "DELETE_SWIPE_UP",
+                params = mapOf(
+                    "prevInitialEnd" to prevInitialEnd,
+                    "prevCurrentStart" to prevCurrentStart,
+                    "stepCount" to prevStepCount,
+                    "hasExpectedSelection" to hasSel,
+                    "willDelete" to hasSel,
+                    "skipReason" to if (hasSel) "none" else "connection_hasSelection_false"
+                ),
+                stateBefore = stateBefore,
+                gestureId = gestureId
+            )
+        }
+        if (!hasSel) {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.scheduleExtendedSnapshots(
+                    triggerActionId = gestureId ?: ImeDiagnosticsRecorder.currentAction,
+                    triggerType = "DELETE_SWIPE_UP_NOOP"
+                ) { connection.captureExtendedSnapshot() }
+            }
+            return
+        }
         inputLogic.finishInput()
         inputLogic.deleteSwipedSelection {
             onCodeInput(KeyCode.DELETE, Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE, false)
         }
         if (settings.current.mDeleteSwipeWordByWord) inputLogic.markSpaceKeptBySwipe()
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "DELETE_SWIPE",
+                type = "DELETE_SWIPE_DONE",
+                stateAfter = inputLogic.captureInternalStateSnapshot(),
+                parentActionId = gestureId,
+                gestureId = gestureId
+            )
+            ImeDiagnosticsRecorder.scheduleExtendedSnapshots(
+                triggerActionId = gestureId ?: ImeDiagnosticsRecorder.currentAction,
+                triggerType = "DELETE_SWIPE_DONE"
+            ) { connection.captureExtendedSnapshot() }
+        }
         keyboardSwitcher.requestUpdatingShiftState(
             inputLogic.getCurrentAutoCapsState(settings.current),
             inputLogic.getCurrentRecapitalizeState()
@@ -1065,6 +1169,20 @@ class KeyboardActionListenerImpl(private val latinIME: LatinIME, private val inp
     }
 
     override fun resetMetaState() {
+        if (ImeDiagnosticsRecorder.isRecording && deleteSwipeInitialEnd != -1) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "DELETE_SWIPE",
+                type = "DELETE_SWIPE_CANCELLED",
+                params = mapOf(
+                    "reason" to "reset_meta_state",
+                    "prevInitialEnd" to deleteSwipeInitialEnd,
+                    "prevCurrentStart" to deleteSwipeCurrentStart
+                ),
+                stateBefore = inputLogic.captureInternalStateSnapshot(),
+                gestureId = deleteSwipeDiagGestureId.takeIf { it > 0 }
+            )
+        }
+        deleteSwipeDiagGestureId = 0
         metaState = 0
         mConsumedPhysicalKeys.clear()
         deleteSwipeInitialText = ""

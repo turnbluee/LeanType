@@ -58,6 +58,7 @@ import helium314.keyboard.compat.ImeCompat.switchInputMethod
 import helium314.keyboard.compat.ImeCompat.switchInputMethodAndSubtypeCompat
 import helium314.keyboard.compat.ImeCompat.switchInputMethodCompat
 import helium314.keyboard.compat.locale
+import helium314.keyboard.latin.diagnostics.ImeDiagnosticsRecorder
 import helium314.keyboard.dictionarypack.DictionaryPackConstants
 import helium314.keyboard.event.Event
 import helium314.keyboard.event.HapticEvent
@@ -237,6 +238,7 @@ class LatinIME : InputMethodService(),
         AudioAndHapticFeedbackManager.init(this)
         AccessibilityUtils.init(this)
         AppQuirksManager.init(this)
+        ImeDiagnosticsRecorder.initialize(this)
         RevertedCorrectionHistory.init(this)
         statsUtilsManager.onCreate(this, dictionaryFacilitator)
         displayContext = getDisplayContext()
@@ -448,6 +450,7 @@ class LatinIME : InputMethodService(),
         }
         
         settings.onDestroy()
+        ImeDiagnosticsRecorder.onServiceDestroy()
         try { unregisterReceiver(ringerModeChangeReceiver) } catch (e: Exception) {}
         try { unregisterReceiver(screenStateReceiver) } catch (e: Exception) {}
         try { unregisterReceiver(dictionaryPackInstallReceiver) } catch (e: Exception) {}
@@ -787,11 +790,72 @@ class LatinIME : InputMethodService(),
 
     override fun setCandidatesView(view: View) { /* To ensure that CandidatesView will never be set. */ }
 
+    fun buildImeDiagnosticsMetadata(): Map<String, Any?> {
+        val sv = settings.current
+        val ia = sv.mInputAttributes
+        val subtype = richImm.currentSubtype
+        val gestureEngine = when {
+            !sv.mGestureInputEnabled -> "disabled"
+            SwipeDecoder.libraryDecides() -> "google_or_external_lib"
+            else -> "builtin_or_plugin"
+        }
+        return mapOf(
+            "locale" to subtype.locale.toLanguageTag(),
+            "layout" to subtype.mainLayoutName,
+            "gestureEngine" to gestureEngine,
+            "autoCorrectEnabled" to sv.mAutoCorrectEnabled,
+            "autoCorrectTrigger" to sv.mAutoCorrectTrigger,
+            "autospaceAfterGesture" to sv.mAutospaceAfterGestureTyping,
+            "autospaceBeforeGesture" to sv.mAutospaceBeforeGestureTyping,
+            "autospaceAfterPunctuation" to sv.mAutospaceAfterPunctuation,
+            "autospaceAfterSuggestion" to sv.mAutospaceAfterSuggestion,
+            "isAutoSpaceDisabled" to sv.isAutoSpaceDisabled,
+            "deleteSwipeEnabled" to sv.mDeleteSwipeEnabled,
+            "deleteSwipeWordByWord" to sv.mDeleteSwipeWordByWord,
+            "needsToLookupSuggestions" to sv.needsToLookupSuggestions(),
+            "inputAttrShouldShowSuggestions" to ia.mShouldShowSuggestions,
+            "inputAttrMayOverrideSuggestions" to ia.mMayOverrideShowingSuggestions,
+            "inputAttrShouldAutoCorrect" to ia.mInputTypeShouldAutoCorrect,
+            "inputAttrShouldInsertSpaces" to ia.mShouldInsertSpacesAutomatically,
+            "inputAttrNoLearning" to ia.mNoLearning,
+            "inputAttrIsTypeNull" to ia.isTypeNull,
+            "inputAttrAppCompletions" to ia.mApplicationSpecifiedCompletionOn,
+            "incognitoMode" to sv.mIncognitoModeEnabled
+        )
+    }
+
     override fun onStartInput(editorInfo: EditorInfo, restarting: Boolean) {
+        // Always track editor info (even when recording is off) so fail-closed authorization is accurate.
+        ImeDiagnosticsRecorder.trackEditorInfo(editorInfo, bumpGeneration = true)
+        if (ImeDiagnosticsRecorder.isRecording) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "IME",
+                type = "LIFECYCLE_ON_START_INPUT",
+                params = mapOf(
+                    "restarting" to restarting,
+                    "packageName" to (editorInfo.packageName ?: "unknown"),
+                    "initialSel" to "[${editorInfo.initialSelStart},${editorInfo.initialSelEnd}]"
+                ),
+                causalLink = "lifecycle"
+            )
+        }
         handler.onStartInput(editorInfo, restarting)
     }
 
     override fun onStartInputView(editorInfo: EditorInfo, restarting: Boolean) {
+        ImeDiagnosticsRecorder.trackEditorInfo(editorInfo, bumpGeneration = !restarting)
+        if (ImeDiagnosticsRecorder.isRecording) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "IME",
+                type = "LIFECYCLE_ON_START_INPUT_VIEW",
+                params = mapOf(
+                    "restarting" to restarting,
+                    "packageName" to (editorInfo.packageName ?: "unknown"),
+                    "initialSel" to "[${editorInfo.initialSelStart},${editorInfo.initialSelEnd}]"
+                ),
+                causalLink = "lifecycle"
+            )
+        }
         handler.onStartInputView(editorInfo, restarting)
         statsUtilsManager.onStartInputView()
         val isFloating = FloatingKeyboardManager.isFloatingMode(displayContext ?: this)
@@ -804,6 +868,14 @@ class LatinIME : InputMethodService(),
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        if (ImeDiagnosticsRecorder.isRecording) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "IME",
+                type = "LIFECYCLE_ON_FINISH_INPUT_VIEW",
+                params = mapOf("finishingInput" to finishingInput),
+                causalLink = "lifecycle"
+            )
+        }
         if (finishingInput) {
             RevertedCorrectionHistory.clear()
         }
@@ -820,6 +892,14 @@ class LatinIME : InputMethodService(),
     }
 
     override fun onFinishInput() {
+        if (ImeDiagnosticsRecorder.isRecording) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "IME",
+                type = "LIFECYCLE_ON_FINISH_INPUT",
+                causalLink = "lifecycle"
+            )
+        }
+        ImeDiagnosticsRecorder.clearTrackedEditorOnFinishInput()
         isExplicitShowRequested = false
         handler.onFinishInput()
         floatingKeyboardManager?.resetDragAndResizeState()
@@ -952,6 +1032,15 @@ class LatinIME : InputMethodService(),
             loadSettings()
             currentSettingsValues = settings.current
             suggestionStripView?.updateVoiceKey()
+        }
+        if (ImeDiagnosticsRecorder.isRecording) {
+            // Emit post-loadSettings editor/settings metadata so InputAttributes & quirks reflect the active editor.
+            ImeDiagnosticsRecorder.onEditorSessionUpdated(
+                editorInfo = editorInfo,
+                adjustedInputType = currentSettingsValues.mInputAttributes.mInputType,
+                imeMetadata = buildImeDiagnosticsMetadata(),
+                bumpGeneration = false
+            )
         }
         
         val needToCallLoadKeyboardLater: Boolean
@@ -1204,6 +1293,49 @@ class LatinIME : InputMethodService(),
         super.onUpdateCursorAnchorInfo(cursorAnchorInfo)
         // only used by the delete swipe to know where the cursor line is, see KeyboardActionListenerImpl
         inputLogic.connection.lastCursorAnchorInfo = cursorAnchorInfo
+        if (ImeDiagnosticsRecorder.isRecording) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "IME",
+                type = "LIFECYCLE_ON_UPDATE_CURSOR_ANCHOR",
+                params = mapOf(
+                    "sel" to "[${cursorAnchorInfo.selectionStart},${cursorAnchorInfo.selectionEnd}]",
+                    "composingStart" to cursorAnchorInfo.composingTextStart,
+                    "composingLen" to (cursorAnchorInfo.composingText?.length ?: 0)
+                ),
+                causalLink = "async_callback_temporal"
+            )
+        }
+    }
+
+    override fun onUpdateExtractedText(token: Int, text: android.view.inputmethod.ExtractedText?) {
+        super.onUpdateExtractedText(token, text)
+        if (ImeDiagnosticsRecorder.isRecording) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "IME",
+                type = "LIFECYCLE_ON_UPDATE_EXTRACTED_TEXT",
+                params = mapOf(
+                    "token" to token,
+                    "hasText" to (text != null),
+                    "sel" to if (text != null) "[${text.selectionStart},${text.selectionEnd}]" else "null",
+                    "startOffset" to (text?.startOffset ?: -1),
+                    "textLen" to (text?.text?.length ?: 0)
+                ),
+                causalLink = "async_callback_temporal"
+            )
+        }
+    }
+
+    override fun onViewClicked(focusChanged: Boolean) {
+        super.onViewClicked(focusChanged)
+        if (ImeDiagnosticsRecorder.isRecording) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "IME",
+                type = "LIFECYCLE_ON_VIEW_CLICKED",
+                params = mapOf("focusChanged" to focusChanged),
+                stateAfter = inputLogic.captureInternalStateSnapshot(),
+                causalLink = "async_callback_temporal"
+            )
+        }
     }
 
     override fun onUpdateSelection(
@@ -1212,6 +1344,21 @@ class LatinIME : InputMethodService(),
         composingSpanStart: Int, composingSpanEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, composingSpanStart, composingSpanEnd)
+        if (ImeDiagnosticsRecorder.isRecording) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "IME",
+                type = "IME_ON_UPDATE_SELECTION",
+                params = mapOf(
+                    "oldSel" to "[$oldSelStart,$oldSelEnd]",
+                    "newSel" to "[$newSelStart,$newSelEnd]",
+                    "composingSpan" to "[$composingSpanStart,$composingSpanEnd]",
+                    "isInputViewShown" to isInputViewShown,
+                    "stripVisible" to keyboardSwitcher.isShowingStripContainer
+                ),
+                stateBefore = inputLogic.captureInternalStateSnapshot(),
+                causalLink = "async_callback_temporal"
+            )
+        }
         mShownKeyChoices?.let {
             // a slow editor may only now report the way to the cursor after the held key
             val catchingUp = newSelStart == newSelEnd && newSelStart > oldSelStart && newSelStart <= it.cursor

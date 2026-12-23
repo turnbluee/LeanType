@@ -20,6 +20,21 @@ if (keystorePropertiesFile.exists()) {
 val betaSuffix = Regex("beta-\\d+-(\\d+)").matchEntire(providers.environmentVariable("GITHUB_REF_NAME").orNull ?: "")
     ?.let { "-beta" + it.groupValues[1] } ?: ""
 
+val gitCommitShort = runCatching {
+    val process = ProcessBuilder("git", "rev-parse", "--short", "HEAD")
+        .directory(rootProject.projectDir)
+        .redirectErrorStream(true)
+        .start()
+    val out = process.inputStream.bufferedReader().readText().trim()
+    val base = if (process.waitFor() == 0 && out.matches(Regex("[0-9a-fA-F]{6,12}"))) out else "unknown"
+    val dirtyProc = ProcessBuilder("git", "status", "--porcelain")
+        .directory(rootProject.projectDir)
+        .redirectErrorStream(true)
+        .start()
+    val dirtyOut = dirtyProc.inputStream.bufferedReader().readText().trim()
+    if (dirtyProc.waitFor() == 0 && dirtyOut.isNotEmpty() && base != "unknown") "$base-dirty" else base
+}.getOrDefault("unknown")
+
 android {
     compileSdk = 36
 
@@ -28,6 +43,7 @@ android {
         // the lite release APKs are the ones built with -PenglishOnly
         buildConfigField("boolean", "LITE", providers.gradleProperty("englishOnly").isPresent.toString())
         buildConfigField("String", "BETA_SUFFIX", "\"$betaSuffix\"")
+        buildConfigField("String", "GIT_COMMIT", "\"$gitCommitShort\"")
         minSdk = 23
         targetSdk = 35
         // ponytail: release version 4.3.3

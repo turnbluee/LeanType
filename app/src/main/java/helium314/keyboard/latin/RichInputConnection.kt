@@ -40,6 +40,8 @@ import helium314.keyboard.latin.common.hasLetterBeforeLastSpaceBeforeCursor
 import helium314.keyboard.latin.common.nonWordCodePointAndNoSpaceBeforeCursor
 import helium314.keyboard.latin.common.UnicodeSurrogate
 import helium314.keyboard.latin.define.DebugFlags
+import helium314.keyboard.latin.diagnostics.ImeDiagnosticsConfig
+import helium314.keyboard.latin.diagnostics.ImeDiagnosticsRecorder
 import helium314.keyboard.latin.inputlogic.PrivateCommandPerformer
 import helium314.keyboard.latin.settings.Settings
 import helium314.keyboard.latin.settings.SpacingAndPunctuations
@@ -199,11 +201,13 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
     }
 
     fun beginBatchEdit() {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        var icResult: Boolean? = null
         if (++mNestLevel == 1) {
             mIC = refreshInputConnection()
             if (isConnected()) {
                 try {
-                    mIC?.beginBatchEdit()
+                    icResult = mIC?.beginBatchEdit()
                 } catch (e: Exception) {
                     // Contract-violating host app threw on beginBatchEdit. The underlying
                     // IC did not open a batch, so reset the nest level; otherwise every
@@ -221,21 +225,32 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         } else if (mNestLevel > 10) {
             Log.w(TAG, "Nest level unusually high : $mNestLevel")
         }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_BEGIN_BATCH_EDIT",
+                params = mapOf("nestLevel" to mNestLevel, "sentToIc" to (icResult != null)),
+                result = icResult
+            )
+        }
 
         if (DEBUG_BATCH_NESTING) checkBatchEdit()
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug()
     }
 
     fun endBatchEdit() {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
         if (mNestLevel <= 0) {
             mNestLevel = 0
             return
         }
 
+        var icResult: Boolean? = null
+        var cursorUpdateStatus = "not_applicable"
         if (--mNestLevel == 0) {
             if (isConnected()) {
                 try {
-                    mIC?.endBatchEdit()
+                    icResult = mIC?.endBatchEdit()
                 } catch (e: Exception) {
                     Log.w(TAG, "endBatchEdit threw", e)
                 }
@@ -244,13 +259,33 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
                 val now = SystemClock.uptimeMillis()
                 if (now - mLastCursorUpdateRequestTime >= 100L) {
                     mLastCursorUpdateRequestTime = now
-                    try {
-                        mIC?.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
+                    cursorUpdateStatus = try {
+                        val r = mIC?.requestCursorUpdates(InputConnection.CURSOR_UPDATE_IMMEDIATE)
+                        when (r) {
+                            true -> "returned_true"
+                            false -> "returned_false"
+                            null -> "no_ic"
+                        }
                     } catch (e: Exception) {
                         Log.w(TAG, "Failed to request cursor updates in web editor", e)
+                        "exception"
                     }
+                } else {
+                    cursorUpdateStatus = "throttled"
                 }
             }
+        }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_END_BATCH_EDIT",
+                params = mapOf(
+                    "nestLevel" to mNestLevel,
+                    "sentToIc" to (icResult != null),
+                    "cursorUpdateStatus" to cursorUpdateStatus
+                ),
+                result = icResult
+            )
         }
 
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug()
@@ -281,9 +316,14 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         newSelEnd: Int,
         shouldFinishComposition: Boolean
     ): Boolean {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val prevExpStart = mExpectedSelStart
+        val prevExpEnd = mExpectedSelEnd
+        val prevCompLen = mComposingText.length
+        var finishCompResult: Boolean? = null
         if (isConnected() && shouldFinishComposition) {
             try {
-                mIC?.finishComposingText()
+                finishCompResult = mIC?.finishComposingText()
             } catch (e: Exception) {
                 Log.w(TAG, "finishComposingText threw in host app", e)
             }
@@ -296,6 +336,21 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         // that would block the IME thread while the host app finishes layout.
         if (hasRecentLargeCommit() && mExpectedSelStart == newSelStart && mExpectedSelEnd == newSelEnd) {
             mPendingInFlightDeletions = 0
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_CONNECTION",
+                    type = "IC_RESET_CACHES",
+                    params = mapOf(
+                        "prevExp" to "[$prevExpStart,$prevExpEnd]",
+                        "newSel" to "[$newSelStart,$newSelEnd]",
+                        "shouldFinishComposition" to shouldFinishComposition,
+                        "finishCompResult" to finishCompResult,
+                        "prevCompLen" to prevCompLen,
+                        "skippedReloadReason" to "recent_large_commit"
+                    ),
+                    result = true
+                )
+            }
             return true
         }
 
@@ -304,6 +359,23 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         mPendingInFlightDeletions = 0
 
         val didReloadTextSuccessfully = reloadTextCache()
+
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_RESET_CACHES",
+                params = mapOf(
+                    "prevExp" to "[$prevExpStart,$prevExpEnd]",
+                    "newSel" to "[$newSelStart,$newSelEnd]",
+                    "finalExp" to "[$mExpectedSelStart,$mExpectedSelEnd]",
+                    "shouldFinishComposition" to shouldFinishComposition,
+                    "finishCompResult" to finishCompResult,
+                    "prevCompLen" to prevCompLen,
+                    "reloadedCacheLen" to mCommittedTextBeforeComposingText.length
+                ),
+                result = didReloadTextSuccessfully
+            )
+        }
 
         if (!didReloadTextSuccessfully) {
             Log.d(TAG, "Will try to retrieve text later.")
@@ -353,12 +425,27 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
     private fun reloadCursorPosition() {
         if (!isConnected()) return
 
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
+        var threw = false
         val et = try {
             mIC?.getExtractedText(ExtractedTextRequest(), 0)
         } catch (e: Exception) {
+            threw = true
             Log.w(TAG, "getExtractedText threw in host app", e)
             null
-        } ?: return
+        }
+        if (et == null) {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_CONNECTION",
+                    type = "IC_GET_EXTRACTED_TEXT",
+                    params = mapOf("origin" to "reloadCursorPosition", "status" to if (threw) "exception" else "null"),
+                    durationMs = SystemClock.elapsedRealtime() - t0
+                )
+            }
+            return
+        }
 
         if (et.selectionStart >= 0 && et.selectionEnd >= 0) {
             mExpectedSelStart = et.selectionStart + et.startOffset
@@ -366,6 +453,20 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         } else {
             mExpectedSelStart = INVALID_CURSOR_POSITION
             mExpectedSelEnd = INVALID_CURSOR_POSITION
+        }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_GET_EXTRACTED_TEXT",
+                params = mapOf(
+                    "origin" to "reloadCursorPosition",
+                    "status" to "ok",
+                    "extractedSel" to "[${et.selectionStart},${et.selectionEnd}]",
+                    "startOffset" to et.startOffset,
+                    "expSelAfter" to "[$mExpectedSelStart,$mExpectedSelEnd]"
+                ),
+                durationMs = SystemClock.elapsedRealtime() - t0
+            )
         }
     }
 
@@ -377,18 +478,34 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
     }
 
     fun finishComposingText() {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val prevCompLen = mComposingText.length
         if (DEBUG_BATCH_NESTING) checkBatchEdit()
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug()
 
         mCommittedTextBeforeComposingText.append(mComposingText)
         mComposingText.setLength(0)
 
+        var icResult: Boolean? = null
+        val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
         if (isConnected()) {
             try {
-                mIC?.finishComposingText()
+                icResult = mIC?.finishComposingText()
             } catch (e: Exception) {
                 Log.w(TAG, "finishComposingText threw in host app", e)
             }
+        }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_FINISH_COMPOSING_TEXT",
+                params = mapOf(
+                    "prevComposingLen" to prevCompLen,
+                    "expSel" to "[$mExpectedSelStart,$mExpectedSelEnd]"
+                ),
+                result = icResult,
+                durationMs = SystemClock.elapsedRealtime() - t0
+            )
         }
     }
 
@@ -450,15 +567,28 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
             }
         }
 
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
+        val opId = if (diagActive) ImeDiagnosticsRecorder.nextOperationId() else 0
+        var commitMode = "disconnected"
+        var icResult: Boolean? = null
+        var replaceSetCompResult: Boolean? = null
+        var replaceFinishCompResult: Boolean? = null
+        var outgoingPayload: CharSequence = text
         if (isConnected()) {
             try {
                 val isDirectCommit = AppQuirksManager.isDirectCommitApp(mParent.currentInputEditorInfo?.packageName)
                 if (replaceWebComposition) {
-                    mIC?.setComposingText(text, newCursorPosition)
-                    mIC?.finishComposingText()
+                    commitMode = "replaceWebComposition(setComposing+finish)"
+                    replaceSetCompResult = mIC?.setComposingText(text, newCursorPosition)
+                    replaceFinishCompResult = mIC?.finishComposingText()
+                    icResult = (replaceSetCompResult == true) && (replaceFinishCompResult == true)
                 } else if (isDirectCommit || text.length > Constants.EDITOR_CONTENTS_CACHE_SIZE || text !is Spanned) {
-                    mIC?.commitText(text.toString(), newCursorPosition)
+                    commitMode = if (isDirectCommit) "directPlain" else "plain"
+                    outgoingPayload = text.toString()
+                    icResult = mIC?.commitText(outgoingPayload, newCursorPosition)
                 } else {
+                    commitMode = "spanned"
                     mTempObjectForCommitText.clear()
                     mTempObjectForCommitText.append(text)
 
@@ -485,7 +615,8 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
                         }
                     }
 
-                    mIC?.commitText(mTempObjectForCommitText, newCursorPosition)
+                    outgoingPayload = mTempObjectForCommitText
+                    icResult = mIC?.commitText(mTempObjectForCommitText, newCursorPosition)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "commitText threw in host app", e)
@@ -493,6 +624,49 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
             if (InputTypeUtils.isWebEditor(mParent.currentInputEditorInfo)) {
                 // Invalidate local committed text cache in web editors to prevent stale reads and insertion loops
                 mCommittedTextBeforeComposingText.setLength(0)
+            }
+        }
+        if (diagActive) {
+            val dur = SystemClock.elapsedRealtime() - t0
+            if (replaceWebComposition) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_CONNECTION",
+                    type = "IC_SET_COMPOSING_TEXT",
+                    params = mapOf(
+                        "origin" to "replaceWebComposition",
+                        "text" to ImeDiagnosticsRecorder.textSummary(outgoingPayload),
+                        "newCursorPosition" to newCursorPosition,
+                        "expSelAfter" to "[$mExpectedSelStart,$mExpectedSelEnd]"
+                    ),
+                    result = replaceSetCompResult,
+                    durationMs = dur,
+                    opId = opId
+                )
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_CONNECTION",
+                    type = "IC_FINISH_COMPOSING_TEXT",
+                    params = mapOf(
+                        "origin" to "replaceWebComposition",
+                        "expSelAfter" to "[$mExpectedSelStart,$mExpectedSelEnd]"
+                    ),
+                    result = replaceFinishCompResult,
+                    opId = opId
+                )
+            } else {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_CONNECTION",
+                    type = "IC_COMMIT_TEXT",
+                    params = mapOf(
+                        "text" to ImeDiagnosticsRecorder.textSummary(outgoingPayload),
+                        "newCursorPosition" to newCursorPosition,
+                        "mode" to commitMode,
+                        "replaceWebComposition" to false,
+                        "expSelAfter" to "[$mExpectedSelStart,$mExpectedSelEnd]"
+                    ),
+                    result = icResult,
+                    durationMs = dur,
+                    opId = opId
+                )
             }
         }
     }
@@ -530,7 +704,9 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
     }
 
     fun getSelectedText(flags: Int): CharSequence? {
-        return if (isConnected()) {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
+        val res = if (isConnected()) {
             try {
                 mIC?.getSelectedText(flags)
             } catch (e: Exception) {
@@ -538,6 +714,19 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
                 null
             }
         } else null
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_GET_SELECTED_TEXT",
+                params = mapOf(
+                    "flags" to flags,
+                    "text" to ImeDiagnosticsRecorder.textSummary(res),
+                    "expSel" to "[$mExpectedSelStart,$mExpectedSelEnd]"
+                ),
+                durationMs = SystemClock.elapsedRealtime() - t0
+            )
+        }
+        return res
     }
 
     fun canDeleteCharacters(): Boolean = mExpectedSelStart > 0
@@ -550,12 +739,36 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
     /** Text before the cursor asked from the editor, not from the cache: arrow key events don't update the cache */
     fun getTextBeforeCursorFromEditor(n: Int): CharSequence? {
         if (n <= 0 || !isConnected()) return null
-        return try {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
+        var threw = false
+        val res = try {
             mIC?.getTextBeforeCursor(n, 0)
         } catch (e: Exception) {
+            threw = true
             Log.w(TAG, "getTextBeforeCursor threw in host app", e)
             null
         }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_GET_TEXT_BEFORE_CURSOR",
+                params = mapOf(
+                    "n" to n,
+                    "flags" to 0,
+                    "operation" to "DIRECT_FROM_EDITOR",
+                    "status" to when {
+                        threw -> "exception"
+                        res == null -> "null"
+                        res.isEmpty() -> "empty"
+                        else -> "ok"
+                    },
+                    "text" to ImeDiagnosticsRecorder.textSummary(res)
+                ),
+                durationMs = SystemClock.elapsedRealtime() - t0
+            )
+        }
+        return res
     }
 
     fun hasComposingText(): Boolean = mComposingText.isNotEmpty()
@@ -707,17 +920,41 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
             return null
         }
 
+        val diagActive = ImeDiagnosticsRecorder.isRecording
         val startTime = SystemClock.uptimeMillis()
+        var threw = false
         val result = try {
             mIC?.getTextBeforeCursor(n, flags)
         } catch (e: Exception) {
+            threw = true
             // Host apps frequently throw RuntimeExceptions here when their editor view was
             // already destroyed but the framework still reports an active connection.
             Log.w(TAG, "getTextBeforeCursor threw in host app", e)
             null
         }
-
+        val dur = SystemClock.uptimeMillis() - startTime
+        // IMPORTANT: Run lag detection BEFORE any diagnostic summarization/logging so
+        // diagnostics never contribute to slow-InputConnection thresholds.
         detectLaggyConnection(operation, timeout, startTime)
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_GET_TEXT_BEFORE_CURSOR",
+                params = mapOf(
+                    "n" to n,
+                    "flags" to flags,
+                    "operation" to OPERATION_NAMES.getOrElse(operation) { operation.toString() },
+                    "status" to when {
+                        threw -> "exception"
+                        result == null -> "null"
+                        result.isEmpty() -> "empty"
+                        else -> "ok"
+                    },
+                    "text" to ImeDiagnosticsRecorder.textSummary(result)
+                ),
+                durationMs = dur
+            )
+        }
 
         val isWeb = InputTypeUtils.isWebEditor(mParent.currentInputEditorInfo)
         if (operation != OPERATION_RELOAD_TEXT_CACHE && !isWeb && (mCommittedTextBeforeComposingText.isNotEmpty() || mComposingText.isNotEmpty()) &&
@@ -839,16 +1076,38 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
             return null
         }
 
+        val diagActive = ImeDiagnosticsRecorder.isRecording
         val startTime = SystemClock.uptimeMillis()
+        var threw = false
         val result = try {
             mIC?.getTextAfterCursor(n, flags)
         } catch (e: Exception) {
+            threw = true
             // Same defense as getTextBeforeCursor: contract-violating hosts must not crash the IME.
             Log.w(TAG, "getTextAfterCursor threw in host app", e)
             null
         }
-
+        val dur = SystemClock.uptimeMillis() - startTime
+        // IMPORTANT: Run lag detection BEFORE any diagnostic summarization/logging.
         detectLaggyConnection(operation, timeout, startTime)
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_GET_TEXT_AFTER_CURSOR",
+                params = mapOf(
+                    "n" to n,
+                    "flags" to flags,
+                    "status" to when {
+                        threw -> "exception"
+                        result == null -> "null"
+                        result.isEmpty() -> "empty"
+                        else -> "ok"
+                    },
+                    "text" to ImeDiagnosticsRecorder.textSummary(result)
+                ),
+                durationMs = dur
+            )
+        }
 
         return result
     }
@@ -895,12 +1154,30 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
             mExpectedSelStart = 0
         }
 
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
+        var icResult: Boolean? = null
         if (isConnected()) {
             try {
-                mIC?.deleteSurroundingText(beforeLength, 0)
+                icResult = mIC?.deleteSurroundingText(beforeLength, 0)
             } catch (e: Exception) {
                 Log.w(TAG, "deleteSurroundingText threw in host app", e)
             }
+        }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_DELETE_SURROUNDING_TEXT",
+                params = mapOf(
+                    "before" to beforeLength,
+                    "after" to 0,
+                    "method" to "deleteTextBeforeCursor",
+                    "expSelAfter" to "[$mExpectedSelStart,$mExpectedSelEnd]",
+                    "composingLenAfter" to mComposingText.length
+                ),
+                result = icResult,
+                durationMs = SystemClock.elapsedRealtime() - t0
+            )
         }
 
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug()
@@ -940,12 +1217,30 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
             mExpectedSelStart = 0
         }
 
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
+        var icResult: Boolean? = null
         if (isConnected()) {
             try {
-                mIC?.deleteSurroundingText(safeBefore, safeAfter)
+                icResult = mIC?.deleteSurroundingText(safeBefore, safeAfter)
             } catch (e: Exception) {
                 Log.w(TAG, "deleteSurroundingText threw in host app", e)
             }
+        }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_DELETE_SURROUNDING_TEXT",
+                params = mapOf(
+                    "before" to safeBefore,
+                    "after" to safeAfter,
+                    "method" to "deleteSurroundingText",
+                    "expSelAfter" to "[$mExpectedSelStart,$mExpectedSelEnd]",
+                    "composingLenAfter" to mComposingText.length
+                ),
+                result = icResult,
+                durationMs = SystemClock.elapsedRealtime() - t0
+            )
         }
 
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug()
@@ -972,14 +1267,42 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
      * The cached text ends at the selection start, so it stays as it is.
      */
     fun deleteSelection() {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val prevSelStart = mExpectedSelStart
+        val prevSelEnd = mExpectedSelEnd
         if (DEBUG_BATCH_NESTING) checkBatchEdit()
         mExpectedSelEnd = mExpectedSelStart
         mComposingText.setLength(0)
-        if (!isConnected()) return
+        if (!isConnected()) {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_CONNECTION",
+                    type = "IC_DELETE_SELECTION",
+                    params = mapOf("prevSel" to "[$prevSelStart,$prevSelEnd]", "connected" to false),
+                    result = false
+                )
+            }
+            return
+        }
+        val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
+        var icResult: Boolean? = null
         try {
-            mIC?.commitText("", 1)
+            icResult = mIC?.commitText("", 1)
         } catch (e: Exception) {
             Log.w(TAG, "commitText threw in host app", e)
+        }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_DELETE_SELECTION",
+                params = mapOf(
+                    "prevSel" to "[$prevSelStart,$prevSelEnd]",
+                    "expSelAfter" to "[$mExpectedSelStart,$mExpectedSelEnd]",
+                    "method" to "commitText_empty"
+                ),
+                result = icResult,
+                durationMs = SystemClock.elapsedRealtime() - t0
+            )
         }
     }
 
@@ -1050,13 +1373,46 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
             }
         }
 
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
+        var icResult: Boolean? = null
         if (isConnected()) {
             try {
-                mIC?.sendKeyEvent(keyEvent)
+                icResult = mIC?.sendKeyEvent(keyEvent)
             } catch (e: Exception) {
                 Log.w(TAG, "sendKeyEvent threw in host app", e)
             }
         }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_SEND_KEY_EVENT",
+                params = mapOf(
+                    "action" to keyEvent.action,
+                    "keyCategory" to sanitizeKeyEventCode(keyEvent.keyCode),
+                    "expSelAfter" to "[$mExpectedSelStart,$mExpectedSelEnd]"
+                ),
+                result = icResult,
+                durationMs = SystemClock.elapsedRealtime() - t0
+            )
+        }
+    }
+
+    private fun sanitizeKeyEventCode(keyCode: Int): String = when (keyCode) {
+        KeyEvent.KEYCODE_DEL -> "KEYCODE_DEL"
+        KeyEvent.KEYCODE_FORWARD_DEL -> "KEYCODE_FORWARD_DEL"
+        KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> "KEYCODE_ENTER"
+        KeyEvent.KEYCODE_SPACE -> "KEYCODE_SPACE"
+        KeyEvent.KEYCODE_TAB -> "KEYCODE_TAB"
+        KeyEvent.KEYCODE_ESCAPE -> "KEYCODE_ESCAPE"
+        KeyEvent.KEYCODE_SHIFT_LEFT, KeyEvent.KEYCODE_SHIFT_RIGHT -> "KEYCODE_SHIFT"
+        KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
+        KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> KeyEvent.keyCodeToString(keyCode)
+        KeyEvent.KEYCODE_MOVE_HOME, KeyEvent.KEYCODE_MOVE_END -> KeyEvent.keyCodeToString(keyCode)
+        in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9,
+        in KeyEvent.KEYCODE_NUMPAD_0..KeyEvent.KEYCODE_NUMPAD_9 -> "PRINTABLE_DIGIT"
+        in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> "PRINTABLE_LETTER"
+        else -> "OTHER_KEY"
     }
 
     fun setComposingRegion(start: Int, end: Int): Boolean {
@@ -1099,7 +1455,9 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
             textBeforeCursor.subSequence(0, safeIndex)
         )
 
-        return if (isConnected()) {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
+        val icResult = if (isConnected()) {
             try {
                 mIC?.setComposingRegion(adjustedStart, end) ?: false
             } catch (e: Exception) {
@@ -1109,6 +1467,22 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         } else {
             false
         }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_SET_COMPOSING_REGION",
+                params = mapOf(
+                    "requestedStart" to start,
+                    "adjustedStart" to adjustedStart,
+                    "end" to end,
+                    "expSel" to "[$mExpectedSelStart,$mExpectedSelEnd]",
+                    "composingLen" to mComposingText.length
+                ),
+                result = icResult,
+                durationMs = SystemClock.elapsedRealtime() - t0
+            )
+        }
+        return icResult
     }
 
     fun setComposingTextWithBackgroundColor(
@@ -1138,6 +1512,8 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
     }
 
     fun setComposingText(text: CharSequence, newCursorPosition: Int): Boolean {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val prevCompLen = mComposingText.length
         if (DEBUG_BATCH_NESTING) checkBatchEdit()
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug()
 
@@ -1147,16 +1523,46 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         mComposingText.setLength(0)
         mComposingText.append(text)
 
+        val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
+        var icResult: Boolean? = null
         if (isConnected()) {
             if (DebugFlags.DEBUG_ENABLED) {
                 Log.d(TAG, "setting composing text of length ${text.length}")
             }
             try {
-                mIC?.setComposingText(text, newCursorPosition)
+                icResult = mIC?.setComposingText(text, newCursorPosition)
             } catch (e: Exception) {
                 Log.w(TAG, "setComposingText threw in host app", e)
+                if (diagActive) {
+                    ImeDiagnosticsRecorder.recordEvent(
+                        source = "INPUT_CONNECTION",
+                        type = "IC_SET_COMPOSING_TEXT",
+                        params = mapOf(
+                            "text" to ImeDiagnosticsRecorder.textSummary(text),
+                            "prevComposingLen" to prevCompLen,
+                            "newCursorPosition" to newCursorPosition,
+                            "exception" to e.javaClass.simpleName
+                        ),
+                        result = false,
+                        durationMs = SystemClock.elapsedRealtime() - t0
+                    )
+                }
                 return false
             }
+        }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_SET_COMPOSING_TEXT",
+                params = mapOf(
+                    "text" to ImeDiagnosticsRecorder.textSummary(text),
+                    "prevComposingLen" to prevCompLen,
+                    "newCursorPosition" to newCursorPosition,
+                    "expSelAfter" to "[$mExpectedSelStart,$mExpectedSelEnd]"
+                ),
+                result = icResult,
+                durationMs = SystemClock.elapsedRealtime() - t0
+            )
         }
 
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug()
@@ -1165,6 +1571,9 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
     }
 
     fun setSelection(start: Int, end: Int): Boolean {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val prevSelStart = mExpectedSelStart
+        val prevSelEnd = mExpectedSelEnd
         if (DEBUG_BATCH_NESTING) checkBatchEdit()
         if (DEBUG_PREVIOUS_TEXT) checkConsistencyForDebug()
 
@@ -1173,6 +1582,14 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         }
 
         if (start < 0 || end < 0) {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_CONNECTION",
+                    type = "IC_SET_SELECTION",
+                    params = mapOf("start" to start, "end" to end, "prevSel" to "[$prevSelStart,$prevSelEnd]", "rejected" to "negative"),
+                    result = false
+                )
+            }
             return false
         }
 
@@ -1184,6 +1601,8 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
             mExpectedSelEnd = end
         }
 
+        val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
+        var icResult: Boolean? = null
         if (isConnected()) {
             val isIcValid = try {
                 mIC?.setSelection(start, end) ?: false
@@ -1191,27 +1610,72 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
                 Log.w(TAG, "setSelection threw in host app", e)
                 false
             }
+            icResult = isIcValid
             if (!isIcValid) {
+                if (diagActive) {
+                    ImeDiagnosticsRecorder.recordEvent(
+                        source = "INPUT_CONNECTION",
+                        type = "IC_SET_SELECTION",
+                        params = mapOf(
+                            "start" to start,
+                            "end" to end,
+                            "prevSel" to "[$prevSelStart,$prevSelEnd]",
+                            "expSelAfter" to "[$mExpectedSelStart,$mExpectedSelEnd]"
+                        ),
+                        result = false,
+                        durationMs = SystemClock.elapsedRealtime() - t0
+                    )
+                }
                 return false
             }
         }
 
-        return reloadTextCache()
+        val reloadOk = reloadTextCache()
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_SET_SELECTION",
+                params = mapOf(
+                    "start" to start,
+                    "end" to end,
+                    "prevSel" to "[$prevSelStart,$prevSelEnd]",
+                    "expSelAfter" to "[$mExpectedSelStart,$mExpectedSelEnd]",
+                    "icResult" to icResult,
+                    "reloadOk" to reloadOk
+                ),
+                result = reloadOk,
+                durationMs = SystemClock.elapsedRealtime() - t0
+            )
+        }
+        return reloadOk
     }
 
     fun performContextMenuAction(actionId: Int): Boolean {
         mIC = refreshInputConnection()
-
-        return if (isConnected()) {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val t0 = if (diagActive) SystemClock.elapsedRealtime() else 0L
+        var threw = false
+        val res = if (isConnected()) {
             try {
                 mIC?.performContextMenuAction(actionId) ?: false
             } catch (e: Exception) {
+                threw = true
                 Log.w(TAG, "performContextMenuAction threw in host app", e)
                 false
             }
         } else {
             false
         }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_PERFORM_CONTEXT_MENU_ACTION",
+                params = mapOf("actionId" to actionId, "exception" to threw),
+                result = res,
+                durationMs = SystemClock.elapsedRealtime() - t0
+            )
+        }
+        return res
     }
 
     fun selectAll() {
@@ -1504,26 +1968,52 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
         composingSpanStart: Int,
         composingSpanEnd: Int
     ): Boolean {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val pendingBefore = mPendingInFlightDeletions
+
+        fun recordBelated(branch: String, result: Boolean): Boolean {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_CONNECTION",
+                    type = "IC_IS_BELATED_EXPECTED_CHECK",
+                    params = mapOf(
+                        "branch" to branch,
+                        "oldSel" to "[$oldSelStart,$oldSelEnd]",
+                        "newSel" to "[$newSelStart,$newSelEnd]",
+                        "expSel" to "[$mExpectedSelStart,$mExpectedSelEnd]",
+                        "composingSpan" to "[$composingSpanStart,$composingSpanEnd]",
+                        "composingCacheLen" to mComposingText.length,
+                        "swipeSelectionEnd" to swipeSelectionEnd,
+                        "pendingDelBefore" to pendingBefore,
+                        "pendingDelAfter" to mPendingInFlightDeletions
+                    ),
+                    result = result,
+                    causalLink = "async_callback_temporal"
+                )
+            }
+            return result
+        }
+
         if (mExpectedSelStart == newSelStart && mExpectedSelEnd == newSelEnd) {
             mPendingInFlightDeletions = 0
             if (composingSpanStart >= 0 && composingSpanEnd >= 0) {
                 if (composingSpanEnd - composingSpanStart < mComposingText.length) {
-                    return false
+                    return recordBelated("exact_match_but_composing_shorter", false)
                 }
             }
-            return true
+            return recordBelated("exact_match", true)
         }
 
         // a slow editor reports an earlier step of the running delete swipe, which only moves the selection start
         if (newSelEnd == swipeSelectionEnd && mExpectedSelEnd == swipeSelectionEnd && newSelStart != newSelEnd) {
-            return true
+            return recordBelated("swipe_selection_in_flight", true)
         }
 
         if (mExpectedSelStart == oldSelStart &&
             mExpectedSelEnd == oldSelEnd &&
             (oldSelStart != newSelStart || oldSelEnd != newSelEnd)
         ) {
-            return false
+            return recordBelated("moved_away_from_expected", false)
         }
 
         val isExpected = (newSelStart == newSelEnd) &&
@@ -1533,7 +2023,7 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
             val moved = kotlin.math.abs(newSelStart - oldSelStart)
             mPendingInFlightDeletions = maxOf(0, mPendingInFlightDeletions - moved)
         }
-        return isExpected
+        return recordBelated(if (isExpected) "monotonic_catchup" else "unexpected_jump_or_selection", isExpected)
     }
 
     fun textBeforeCursorLooksLikeURL(): Boolean {
@@ -1708,6 +2198,92 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
     val expectedSelectionEnd: Int
         get() = mExpectedSelEnd
 
+    val reportedSelectionStart: Int
+        get() = mReportedSelStart
+
+    val composingTextLength: Int
+        get() = mComposingText.length
+
+    val committedCacheLength: Int
+        get() = mCommittedTextBeforeComposingText.length
+
+    val nestLevel: Int
+        get() = mNestLevel
+
+    val pendingInFlightDeletions: Int
+        get() = mPendingInFlightDeletions
+
+    /**
+     * Non-mutating snapshot for Extended diagnostic mode only. Queries the raw InputConnection
+     * directly without touching internal caches, selection, or composing region.
+     * Note: the four IC queries run sequentially and do not represent a single atomic editor state.
+     */
+    fun captureExtendedSnapshot(): Map<String, Any?>? {
+        if (!ImeDiagnosticsRecorder.isExtendedModeActive) return null
+        if (ImeDiagnosticsConfig.isSensitiveField(mParent.currentInputEditorInfo)) return null
+        val ic = mIC ?: return mapOf("connected" to false)
+        val t0 = SystemClock.elapsedRealtime()
+
+        var beforeStatus = "ok"
+        val before = try {
+            ic.getTextBeforeCursor(32, 0).also { if (it == null) beforeStatus = "null" else if (it.isEmpty()) beforeStatus = "empty" }
+        } catch (_: Exception) {
+            beforeStatus = "exception"
+            null
+        }
+
+        var afterStatus = "ok"
+        val after = try {
+            ic.getTextAfterCursor(16, 0).also { if (it == null) afterStatus = "null" else if (it.isEmpty()) afterStatus = "empty" }
+        } catch (_: Exception) {
+            afterStatus = "exception"
+            null
+        }
+
+        var selectedStatus = "ok"
+        val selected = try {
+            ic.getSelectedText(0).also { if (it == null) selectedStatus = "null" else if (it.isEmpty()) selectedStatus = "empty" }
+        } catch (_: Exception) {
+            selectedStatus = "exception"
+            null
+        }
+
+        var extractedStatus = "ok"
+        val et = try {
+            val req = ExtractedTextRequest().apply {
+                hintMaxChars = 64
+                hintMaxLines = 2
+                flags = 0
+            }
+            ic.getExtractedText(req, 0).also { if (it == null) extractedStatus = "null" }
+        } catch (_: Exception) {
+            extractedStatus = "exception"
+            null
+        }
+
+        val dur = SystemClock.elapsedRealtime() - t0
+        val map = LinkedHashMap<String, Any?>()
+        map["snapshotDurMs"] = dur
+        map["atomic"] = false
+        map["expSel"] = "[$mExpectedSelStart,$mExpectedSelEnd]"
+        map["reportedSelStart"] = mReportedSelStart
+        map["cacheComposingUtf16Len"] = mComposingText.length
+        map["cacheCommittedUtf16Len"] = mCommittedTextBeforeComposingText.length
+        map["beforeStatus"] = beforeStatus
+        map["beforeCursor"] = ImeDiagnosticsRecorder.textSummary(before)
+        map["afterStatus"] = afterStatus
+        map["afterCursor"] = ImeDiagnosticsRecorder.textSummary(after)
+        map["selectedStatus"] = selectedStatus
+        map["selectedText"] = ImeDiagnosticsRecorder.textSummary(selected)
+        map["extractedStatus"] = extractedStatus
+        if (et != null) {
+            map["extractedSel"] = "[${et.selectionStart},${et.selectionEnd}]"
+            map["extractedOffset"] = et.startOffset
+            map["extractedTextLen"] = et.text?.length ?: 0
+        }
+        return map
+    }
+
     fun hasSelection(): Boolean =
         mExpectedSelEnd != mExpectedSelStart &&
         mExpectedSelStart != INVALID_CURSOR_POSITION &&
@@ -1740,8 +2316,17 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
 
     fun requestCursorUpdates(enableMonitor: Boolean, requestImmediateCallback: Boolean): Boolean {
         mIC = refreshInputConnection()
+        val diagActive = ImeDiagnosticsRecorder.isRecording
 
         if (!isConnected()) {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_CONNECTION",
+                    type = "IC_REQUEST_CURSOR_UPDATES",
+                    params = mapOf("monitor" to enableMonitor, "immediate" to requestImmediateCallback, "connected" to false),
+                    result = false
+                )
+            }
             return false
         }
 
@@ -1749,12 +2334,27 @@ class RichInputConnection(private val mParent: InputMethodService) : PrivateComm
             (if (enableMonitor) InputConnection.CURSOR_UPDATE_MONITOR else 0) or
                     (if (requestImmediateCallback) InputConnection.CURSOR_UPDATE_IMMEDIATE else 0)
 
-        return try {
+        var threw = false
+        val res = try {
             mIC?.requestCursorUpdates(cursorUpdateMode) ?: false
         } catch (e: Exception) {
+            threw = true
             Log.w(TAG, "requestCursorUpdates threw in host app", e)
             false
         }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_CONNECTION",
+                type = "IC_REQUEST_CURSOR_UPDATES",
+                params = mapOf(
+                    "monitor" to enableMonitor,
+                    "immediate" to requestImmediateCallback,
+                    "exception" to threw
+                ),
+                result = res
+            )
+        }
+        return res
     }
 
     companion object {

@@ -50,6 +50,8 @@ import helium314.keyboard.latin.common.getTextWithSuggestionSpan
 import helium314.keyboard.latin.common.isEmoji
 import helium314.keyboard.latin.common.splitOnWhitespace
 import helium314.keyboard.latin.define.DebugFlags
+import helium314.keyboard.latin.diagnostics.ImeDiagnosticsRecorder
+import helium314.keyboard.latin.diagnostics.InternalStateSnapshot
 import helium314.keyboard.latin.dictionary.Dictionary
 import helium314.keyboard.latin.dictionary.DictionaryFactory
 import helium314.keyboard.latin.settings.Settings
@@ -144,6 +146,43 @@ class InputLogic(
     val suggestedWords: SuggestedWords
         get() = mSuggestedWords
 
+    fun captureInternalStateSnapshot(): InternalStateSnapshot {
+        val typedWord = mWordComposer.getTypedWord()
+        val utf16Len = typedWord.length
+        val inferredStart = if (!mConnection.isCursorPositionKnown() || mConnection.hasSelection()) {
+            -1
+        } else {
+            mConnection.expectedSelectionStart - utf16Len
+        }
+        return InternalStateSnapshot(
+            isComposingWord = mWordComposer.isComposingWord(),
+            wordCodePointCount = mWordComposer.size(),
+            wordUtf16Len = utf16Len,
+            isBatchMode = mWordComposer.isBatchMode(),
+            isResumed = mWordComposer.isResumed(),
+            cursorPosInWord = mWordComposer.cursorPositionWithinWord,
+            isComposingBatchMode = mWordComposer.isComposingWord() && mWordComposer.isBatchMode(),
+            spaceState = mSpaceState,
+            expectedSelStart = mConnection.expectedSelectionStart,
+            expectedSelEnd = mConnection.expectedSelectionEnd,
+            reportedSelStart = mConnection.reportedSelectionStart,
+            composingTextUtf16Len = mConnection.composingTextLength,
+            committedCacheUtf16Len = mConnection.committedCacheLength,
+            inferredComposingStart = inferredStart,
+            nestLevel = mConnection.nestLevel,
+            pendingInFlightDeletions = mConnection.pendingInFlightDeletions,
+            swipeSelectionEnd = mConnection.swipeSelectionEnd,
+            deletingSwipedSelection = mDeletingSwipedSelection,
+            autoCorrectionIndicatorOn = mIsAutoCorrectionIndicatorOn,
+            hasDeletedSwipe = mDeletedSwipe != null,
+            lastComposedCanRevert = mLastComposedWord.canRevertCommit(),
+            lastComposedPickedOverTyped = mLastComposedWord.isPickedOverTypedWord(),
+            lastComposedCommittedLen = mLastComposedWord.mCommittedWord?.length ?: 0,
+            resumedWordStart = mResumedWordStart,
+            resumedWordEnd = mResumedWordEnd
+        )
+    }
+
     fun startInput(combiningSpec: String?, settingsValues: SettingsValues) {
         mCapsLockFromRecapitalize = false
         mEnteredText = null
@@ -186,6 +225,8 @@ class InputLogic(
     }
 
     fun finishInput() {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val stateBefore = if (diagActive) captureInternalStateSnapshot() else null
         if (mWordComposer.isComposingWord()) {
             mConnection.finishComposingText()
             StatsUtils.onWordCommitUserTyped(mWordComposer.getTypedWord(), mWordComposer.isBatchMode())
@@ -194,6 +235,14 @@ class InputLogic(
         mInputLogicHandler.reset()
         mSpaceState = SpaceState.NONE
         mConnection.ensureBatchEditClosed()
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_LOGIC",
+                type = "INPUT_LOGIC_FINISH_INPUT",
+                stateBefore = stateBefore,
+                stateAfter = captureInternalStateSnapshot()
+            )
+        }
     }
 
     fun onUpdateSelection(
@@ -202,23 +251,61 @@ class InputLogic(
         composingSpanStart: Int, composingSpanEnd: Int,
         settingsValues: SettingsValues
     ): Boolean {
-        if (mIsProcessingSelectionUpdate) return false
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        if (mIsProcessingSelectionUpdate) {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_LOGIC",
+                    type = "ON_UPDATE_SELECTION",
+                    params = mapOf(
+                        "oldSel" to "[$oldSelStart,$oldSelEnd]",
+                        "newSel" to "[$newSelStart,$newSelEnd]",
+                        "composingSpan" to "[$composingSpanStart,$composingSpanEnd]",
+                        "decision" to "SKIPPED_REENTRANT"
+                    ),
+                    causalLink = "async_callback_temporal"
+                )
+            }
+            return false
+        }
+        val stateBefore = if (diagActive) captureInternalStateSnapshot() else null
         mIsProcessingSelectionUpdate = true
         mConnection.isSelectionUpdateInProgress = true
         try {
             if (mConnection.isBelatedExpectedUpdate(oldSelStart, newSelStart, oldSelEnd, newSelEnd, composingSpanStart, composingSpanEnd)) {
+                if (diagActive) {
+                    ImeDiagnosticsRecorder.recordEvent(
+                        source = "INPUT_LOGIC",
+                        type = "ON_UPDATE_SELECTION",
+                        params = mapOf(
+                            "oldSel" to "[$oldSelStart,$oldSelEnd]",
+                            "newSel" to "[$newSelStart,$newSelEnd]",
+                            "composingSpan" to "[$composingSpanStart,$composingSpanEnd]",
+                            "isBelatedExpected" to true,
+                            "decision" to "BELATED_IGNORED"
+                        ),
+                        stateBefore = stateBefore,
+                        stateAfter = captureInternalStateSnapshot(),
+                        causalLink = "async_callback_temporal"
+                    )
+                }
                 return false
             }
             // the cursor was moved: text after a deleted swipe is no longer what the user typed in its place
             mDeletedSwipe = null
 
             val isWeb = InputTypeUtils.isWebEditor(getCurrentInputEditorInfo())
+            var webReclaimAttempted = false
+            var webReclaimSucceeded: Boolean? = null
+            var webReclaimResetTriggered = false
             if (isWeb && mWordComposer.isComposingWord() && composingSpanStart == -1 && composingSpanEnd == -1) {
                 // The web editor / contenteditable JS destroyed our composing span in the DOM.
                 // Reclaim the region if possible; otherwise reset composing state to prevent duplicate characters.
                 val now = SystemClock.uptimeMillis()
                 val wordLength = mWordComposer.size()
-                val reclaimed = if (!mIsRecoveringComposingSpan && now - mLastSpanReclaimTime >= 120L && wordLength > 0 && newSelStart >= wordLength) {
+                val canAttempt = !mIsRecoveringComposingSpan && now - mLastSpanReclaimTime >= 120L && wordLength > 0 && newSelStart >= wordLength
+                webReclaimAttempted = canAttempt
+                val reclaimed = if (canAttempt) {
                     mIsRecoveringComposingSpan = true
                     mLastSpanReclaimTime = now
                     try {
@@ -227,7 +314,9 @@ class InputLogic(
                         mIsRecoveringComposingSpan = false
                     }
                 } else false
+                webReclaimSucceeded = reclaimed
                 if (!reclaimed) {
+                    webReclaimResetTriggered = true
                     resetEntireInputState(newSelStart, newSelEnd, false)
                 }
             }
@@ -246,12 +335,54 @@ class InputLogic(
             val selectionChangedOrSafeToReset = (oldSelStart != newSelStart || oldSelEnd != newSelEnd) || !mWordComposer.isComposingWord()
             val hasOrHadSelection = (oldSelStart != oldSelEnd || newSelStart != newSelEnd)
             val moveAmount = newSelStart - oldSelStart
+            val needsLookup = settingsValues.needsToLookupSuggestions()
+            val movedInsideWord = if (!hasOrHadSelection && needsLookup && selectionChangedOrSafeToReset) {
+                mWordComposer.moveCursorByAndReturnIfInsideComposingWord(moveAmount)
+            } else {
+                null
+            }
 
-            if (hasOrHadSelection || !settingsValues.needsToLookupSuggestions() ||
-                (selectionChangedOrSafeToReset && !mWordComposer.moveCursorByAndReturnIfInsideComposingWord(moveAmount))) {
+            val decision: String
+            val reason: String
+            if (hasOrHadSelection || !needsLookup || (selectionChangedOrSafeToReset && movedInsideWord == false)) {
+                decision = "RESET_ENTIRE_STATE"
+                reason = when {
+                    webReclaimResetTriggered -> "web_composing_span_lost_reclaim_failed"
+                    hasOrHadSelection -> "has_or_had_selection"
+                    !needsLookup -> "needs_to_lookup_suggestions_false"
+                    else -> "cursor_outside_composing_word(moveAmount=$moveAmount)"
+                }
                 resetEntireInputState(newSelStart, newSelEnd, false)
             } else {
+                decision = "KEEP_COMPOSING_RESET_CACHES"
+                reason = if (webReclaimSucceeded == true) "web_composing_span_reclaimed" else "inside_composing_or_unchanged"
                 mConnection.resetCachesUponCursorMoveAndReturnSuccess(newSelStart, newSelEnd, false)
+            }
+
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_LOGIC",
+                    type = "ON_UPDATE_SELECTION",
+                    params = mapOf(
+                        "oldSel" to "[$oldSelStart,$oldSelEnd]",
+                        "newSel" to "[$newSelStart,$newSelEnd]",
+                        "composingSpan" to "[$composingSpanStart,$composingSpanEnd]",
+                        "isBelatedExpected" to false,
+                        "isWeb" to isWeb,
+                        "webReclaimAttempted" to webReclaimAttempted,
+                        "webReclaimSucceeded" to webReclaimSucceeded,
+                        "hasOrHadSelection" to hasOrHadSelection,
+                        "needsToLookupSuggestions" to needsLookup,
+                        "selectionChangedOrSafeToReset" to selectionChangedOrSafeToReset,
+                        "moveAmount" to moveAmount,
+                        "movedInsideWord" to movedInsideWord,
+                        "decision" to decision,
+                        "reason" to reason
+                    ),
+                    stateBefore = stateBefore,
+                    stateAfter = captureInternalStateSnapshot(),
+                    causalLink = "async_callback_temporal"
+                )
             }
 
             mRecapitalizeStatus.enable()
@@ -486,7 +617,46 @@ class InputLogic(
         keyboardShiftMode: Int,
         handler: LatinIME.UIHandler
     ): InputTransaction {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
         val event = numberRowSlipToLetter(settingsValues, rawEvent)
+        var actionType: String? = null
+        val actionId = if (diagActive) {
+            val type = when {
+                event.keyCode == KeyCode.DELETE -> "BACKSPACE_PRESSED"
+                event.codePoint == Constants.CODE_SPACE -> "SPACE_PRESSED"
+                event.codePoint == Constants.CODE_ENTER -> "ENTER_PRESSED"
+                event.isFunctionalKeyEvent -> "FUNCTIONAL_KEY_PRESSED"
+                else -> "CHAR_KEY_PRESSED"
+            }
+            actionType = type
+            val keyParams = LinkedHashMap<String, Any?>()
+            // Never log printable keyCode (hardware events populate it with character identity).
+            if (event.isFunctionalKeyEvent || event.keyCode < 0 || event.keyCode == KeyCode.DELETE) {
+                keyParams["keyCode"] = event.keyCode
+            }
+            keyParams["isFunctional"] = event.isFunctionalKeyEvent
+            keyParams["isKeyRepeat"] = event.isKeyRepeat
+            if (event.codePoint == Constants.CODE_SPACE) {
+                keyParams["charClass"] = "SPACE"
+            } else if (event.codePoint > 0) {
+                keyParams["charClass"] = when {
+                    Character.isLetter(event.codePoint) -> "LETTER"
+                    Character.isDigit(event.codePoint) -> "DIGIT"
+                    event.codePoint == '.'.code -> "DOT"
+                    event.codePoint == '-'.code -> "HYPHEN"
+                    else -> "PUNCT_OR_SYM"
+                }
+            }
+            val parentId = if (mDeletingSwipedSelection) ImeDiagnosticsRecorder.currentAction.takeIf { it > 0 } else null
+            ImeDiagnosticsRecorder.beginAction(
+                source = "INPUT_LOGIC",
+                type = type,
+                params = keyParams,
+                state = captureInternalStateSnapshot(),
+                parentActionId = parentId,
+                gestureId = parentId
+            )
+        } else 0
         mWordBeingCorrectedByCursor = null
         mResumedWordStart = -1
         mResumedWordEnd = -1
@@ -566,6 +736,24 @@ class InputLogic(
         } finally {
             mConnection.endBatchEdit()
         }
+        if (diagActive && actionType != null) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_LOGIC",
+                type = "${actionType}_DONE",
+                params = mapOf(
+                    "didAutoCorrect" to inputTransaction.didAutoCorrect(),
+                    "requiresUpdateSuggestions" to inputTransaction.requiresUpdateSuggestions()
+                ),
+                stateAfter = captureInternalStateSnapshot(),
+                actionId = actionId
+            )
+            if ((actionType == "SPACE_PRESSED" || actionType == "BACKSPACE_PRESSED") && !mDeletingSwipedSelection) {
+                ImeDiagnosticsRecorder.scheduleExtendedSnapshots(
+                    triggerActionId = actionId,
+                    triggerType = actionType
+                ) { mConnection.captureExtendedSnapshot() }
+            }
+        }
         return inputTransaction
     }
 
@@ -574,6 +762,14 @@ class InputLogic(
         keyboardSwitcher: KeyboardSwitcher,
         handler: LatinIME.UIHandler
     ) {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        if (diagActive) {
+            ImeDiagnosticsRecorder.beginAction(
+                source = "INPUT_LOGIC",
+                type = "GESTURE_INPUT_START",
+                state = captureInternalStateSnapshot()
+            )
+        }
         mWordBeingCorrectedByCursor = null
         mInputLogicHandler.onStartBatchInput()
         handler.showGesturePreviewAndSetSuggestions(SuggestedWords.getEmptyBatchInstance(), false)
@@ -634,11 +830,30 @@ class InputLogic(
     }
 
     fun onEndBatchInput(batchPointers: InputPointers) {
+        if (ImeDiagnosticsRecorder.isRecording) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_LOGIC",
+                type = "GESTURE_INPUT_END",
+                params = mapOf(
+                    "sequenceNumber" to mAutoCommitSequenceNumber,
+                    "pointerCount" to batchPointers.pointerSize
+                ),
+                stateBefore = captureInternalStateSnapshot()
+            )
+        }
         mInputLogicHandler.updateTailBatchInput(batchPointers, mAutoCommitSequenceNumber)
         ++mAutoCommitSequenceNumber
     }
 
     fun onCancelBatchInput(handler: LatinIME.UIHandler) {
+        if (ImeDiagnosticsRecorder.isRecording) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_LOGIC",
+                type = "GESTURE_INPUT_CANCEL",
+                params = mapOf("sequenceNumber" to mAutoCommitSequenceNumber),
+                stateBefore = captureInternalStateSnapshot()
+            )
+        }
         mInputLogicHandler.onCancelBatchInput()
         handler.showGesturePreviewAndSetSuggestions(
             SuggestedWords.getEmptyInstance(), true /* dismissGestureFloatingPreviewText */
@@ -1534,9 +1749,26 @@ class InputLogic(
         inputTransaction: InputTransaction,
         handler: LatinIME.UIHandler
     ) {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val stateBefore = if (diagActive) captureInternalStateSnapshot() else null
         val codePoint = event.codePoint
         val settingsValues = inputTransaction.settingsValues
         val wasComposingWord = mWordComposer.isComposingWord()
+        val wasBatchMode = mWordComposer.isBatchMode()
+        if (diagActive && Constants.CODE_SPACE == codePoint) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_LOGIC",
+                type = "SPACE_HANDLE_START",
+                params = mapOf(
+                    "wasComposingWord" to wasComposingWord,
+                    "wasBatchMode" to wasBatchMode,
+                    "autoCorrectEnabled" to settingsValues.mAutoCorrectEnabled,
+                    "autoCorrectTrigger" to settingsValues.mAutoCorrectTrigger,
+                    "spaceStateIn" to InternalStateSnapshot.spaceStateName(inputTransaction.spaceState)
+                ),
+                stateBefore = stateBefore
+            )
+        }
         recordRetypedSwipeFromText(settingsValues)
         val needsSegmentation = ScriptUtils.needsWordSegmentation(settingsValues.mLocale)
         val shouldAvoidSendingCode = Constants.CODE_SPACE == codePoint
@@ -1585,6 +1817,19 @@ class InputLogic(
                 val result = TextExpanderUtils.getExpandedWordForTyped(null, textBefore.toString(), mLatinIME)
                 if (result != null && (result.imageUri == null || mLatinIME.acceptsAnyImage())) {
                     if (!isRevertedShortcut(result.matchedString)) {
+                        if (diagActive) {
+                            ImeDiagnosticsRecorder.recordEvent(
+                                source = "INPUT_LOGIC",
+                                type = "TEXT_EXPANDER_MATCH",
+                                params = mapOf(
+                                    "origin" to "handleSeparatorEvent",
+                                    "matchedLen" to result.matchedString.length,
+                                    "prefixLen" to result.prefixLength,
+                                    "expandedLen" to result.expandedText.length,
+                                    "hasImage" to (result.imageUri != null)
+                                )
+                            )
+                        }
                         mConnection.deleteTextBeforeCursor(result.matchedString.length)
                         if (result.imageUri != null) {
                             dispatchExpandedImage(result.imageUri)
@@ -1626,9 +1871,25 @@ class InputLogic(
             mSpaceState = SpaceState.DOUBLE
             inputTransaction.setRequiresUpdateSuggestions()
             StatsUtils.onDoubleSpacePeriod()
+            if (diagActive && Constants.CODE_SPACE == codePoint) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_LOGIC",
+                    type = "SPACE_HANDLE_BRANCH",
+                    params = mapOf("branch" to "DOUBLE_SPACE_PERIOD", "swapWeakSpace" to swapWeakSpace, "needsPrecedingSpace" to needsPrecedingSpace),
+                    stateAfter = captureInternalStateSnapshot()
+                )
+            }
         } else if (swapWeakSpace && trySwapSwapperAndSpace(event, inputTransaction)) {
             mSpaceState = SpaceState.SWAP_PUNCTUATION
             mSuggestionStripViewAccessor.setNeutralSuggestionStrip()
+            if (diagActive && Constants.CODE_SPACE == codePoint) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_LOGIC",
+                    type = "SPACE_HANDLE_BRANCH",
+                    params = mapOf("branch" to "SWAP_WEAK_SPACE", "swapWeakSpace" to swapWeakSpace, "needsPrecedingSpace" to needsPrecedingSpace),
+                    stateAfter = captureInternalStateSnapshot()
+                )
+            }
         } else if (Constants.CODE_SPACE == codePoint) {
             if (DebugFlags.DEBUG_ENABLED) {
                 Log.i("SuggestTrace", "space: wasComposing=$wasComposingWord suggestedWordsEmpty=${mSuggestedWords.isEmpty}")
@@ -1644,6 +1905,20 @@ class InputLogic(
 
             if (!shouldAvoidSendingCode) {
                 mConnection.commitCodePoint(codePoint)
+            }
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_LOGIC",
+                    type = "SPACE_HANDLE_BRANCH",
+                    params = mapOf(
+                        "branch" to "COMMIT_SPACE",
+                        "shouldAvoidSendingCode" to shouldAvoidSendingCode,
+                        "swapWeakSpace" to swapWeakSpace,
+                        "needsPrecedingSpace" to needsPrecedingSpace,
+                        "didAutoCorrect" to inputTransaction.didAutoCorrect()
+                    ),
+                    stateAfter = captureInternalStateSnapshot()
+                )
             }
         } else {
             if (SpaceState.PHANTOM == inputTransaction.spaceState
@@ -1821,6 +2096,8 @@ class InputLogic(
     }
 
     private fun handleBackspaceEvent(event: Event, inputTransaction: InputTransaction) {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val stateBefore = if (diagActive) captureInternalStateSnapshot() else null
         val currentKeyboardScript = inputTransaction.settingsValues.mCurrentKeyboardScript
         mSpaceState = SpaceState.NONE
         mDeleteCount++
@@ -1838,7 +2115,23 @@ class InputLogic(
             // A key event can overtake the swipe's queued setSelection calls in a slow web editor, which then
             // restores the selection after deleting (#1062). deleteSelection keeps the order, but needs an editor
             // that really has the selection: others only understand the delete key.
-            if (mDeletingSwipedSelection && !selection.isNullOrEmpty()) {
+            val useDeleteSelection = mDeletingSwipedSelection && !selection.isNullOrEmpty()
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_LOGIC",
+                    type = "DELETE_DECISION",
+                    params = mapOf(
+                        "mode" to if (useDeleteSelection) "SELECTION_COMMIT_EMPTY" else "SELECTION_KEYCODE_DEL",
+                        "reason" to "has_selection",
+                        "deletingSwipedSelection" to mDeletingSwipedSelection,
+                        "selectedTextLen" to (selection?.length ?: 0),
+                        "expectedHasSelection" to mConnection.hasSelection(),
+                        "numCharsDeleted" to numCharsDeleted
+                    ),
+                    stateBefore = stateBefore
+                )
+            }
+            if (useDeleteSelection) {
                 mConnection.deleteSelection()
             } else {
                 sendDownUpKeyEvent(KeyEvent.KEYCODE_DEL)
@@ -1869,6 +2162,19 @@ class InputLogic(
                 if (textBefore != null && textBefore.toString() == expectedBefore
                     && textAfter != null && textAfter.toString() == expectedAfter
                 ) {
+                    if (diagActive) {
+                        ImeDiagnosticsRecorder.recordEvent(
+                            source = "INPUT_LOGIC",
+                            type = "DELETE_DECISION",
+                            params = mapOf(
+                                "mode" to "REVERT_EXPANDED_SHORTCUT",
+                                "reason" to "backspace_reverts_text_expander",
+                                "beforeLen" to beforeLen,
+                                "afterLen" to afterLen
+                            ),
+                            stateBefore = stateBefore
+                        )
+                    }
                     mJustRevertedExpandedShortcut = mLastShortcutText
                     // deleting the space after an expansion resumes composing its last word, end that first
                     if (mWordComposer.isComposingWord()) {
@@ -1895,7 +2201,18 @@ class InputLogic(
         }
         inputTransaction.requireShiftUpdate(shiftUpdateKind)
 
-        if (handleBackspaceRepeatWordDeletion(event, inputTransaction.settingsValues)) return
+        if (handleBackspaceRepeatWordDeletion(event, inputTransaction.settingsValues)) {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_LOGIC",
+                    type = "DELETE_DECISION",
+                    params = mapOf("mode" to "REPEAT_WORD_DELETE", "reason" to "backspace_repeat_word_mode"),
+                    stateBefore = stateBefore,
+                    stateAfter = captureInternalStateSnapshot()
+                )
+            }
+            return
+        }
 
         if (mWordComposer.isCursorFrontOrMiddleOfComposingWord()) {
             unlearnWord(mWordComposer.getTypedWord(), inputTransaction.settingsValues, Constants.EVENT_BACKSPACE)
@@ -1904,6 +2221,18 @@ class InputLogic(
         if (mWordComposer.isComposingWord()) {
             val wasBatchMode = mWordComposer.isBatchMode()
             val initialLength = mWordComposer.getTypedWord().length
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_LOGIC",
+                    type = "DELETE_DECISION",
+                    params = mapOf(
+                        "mode" to if (wasBatchMode) "WORD_BATCH_DELETE" else "COMPOSING_CHARACTER",
+                        "reason" to if (wasBatchMode) "composing_and_batch_mode" else "composing_not_batch_mode",
+                        "wordLen" to initialLength
+                    ),
+                    stateBefore = stateBefore
+                )
+            }
             var deletedCodePoints = 0
             var deletedSwipe: DeletedSwipe? = null
             if (mWordComposer.isBatchMode()) {
@@ -2009,6 +2338,19 @@ class InputLogic(
                 && !mLastComposedWord.isPickedOverTypedWord()
                 && !TextUtils.isDigitsOnly(mLastComposedWord.mCommittedWord)
             ) {
+                if (diagActive) {
+                    ImeDiagnosticsRecorder.recordEvent(
+                        source = "INPUT_LOGIC",
+                        type = "DELETE_DECISION",
+                        params = mapOf(
+                            "mode" to "REVERT_AUTOCORRECT",
+                            "reason" to "last_composed_can_revert",
+                            "committedLen" to (mLastComposedWord.mCommittedWord?.length ?: 0),
+                            "typedLen" to (mLastComposedWord.mTypedWord?.length ?: 0)
+                        ),
+                        stateBefore = stateBefore
+                    )
+                }
                 val lastComposedWord = mLastComposedWord.mTypedWord
                 revertCommit(inputTransaction)
                 StatsUtils.onRevertAutoCorrect()
@@ -2023,6 +2365,14 @@ class InputLogic(
             if (SpaceState.DOUBLE == inputTransaction.spaceState) {
                 cancelDoubleSpacePeriodCountdown()
                 if (mConnection.revertDoubleSpacePeriod(inputTransaction.settingsValues.mSpacingAndPunctuations)) {
+                    if (diagActive) {
+                        ImeDiagnosticsRecorder.recordEvent(
+                            source = "INPUT_LOGIC",
+                            type = "DELETE_DECISION",
+                            params = mapOf("mode" to "REVERT_DOUBLE_SPACE", "reason" to "space_state_double"),
+                            stateBefore = stateBefore
+                        )
+                    }
                     inputTransaction.setRequiresUpdateSuggestions()
                     mWordComposer.setCapitalizedModeAtStartComposingTime(WordComposer.CAPS_MODE_OFF)
                     StatsUtils.onRevertDoubleSpacePeriod()
@@ -2030,6 +2380,14 @@ class InputLogic(
                 }
             } else if (SpaceState.SWAP_PUNCTUATION == inputTransaction.spaceState) {
                 if (mConnection.revertSwapPunctuation()) {
+                    if (diagActive) {
+                        ImeDiagnosticsRecorder.recordEvent(
+                            source = "INPUT_LOGIC",
+                            type = "DELETE_DECISION",
+                            params = mapOf("mode" to "REVERT_SWAP_PUNCTUATION", "reason" to "space_state_swap_punctuation"),
+                            stateBefore = stateBefore
+                        )
+                    }
                     StatsUtils.onRevertSwapPunctuation()
                     return
                 }
@@ -2039,7 +2397,21 @@ class InputLogic(
             val isWeb = InputTypeUtils.isWebEditor(getCurrentInputEditorInfo())
             if (isWeb) {
                 val fallbackSel = if (event.isKeyRepeat) null else mConnection.getSelectedText(0)
-                if (!TextUtils.isEmpty(fallbackSel) || (!event.isKeyRepeat && mConnection.hasSelection())) {
+                val fallbackHasSel = !TextUtils.isEmpty(fallbackSel) || (!event.isKeyRepeat && mConnection.hasSelection())
+                if (diagActive) {
+                    ImeDiagnosticsRecorder.recordEvent(
+                        source = "INPUT_LOGIC",
+                        type = "DELETE_DECISION",
+                        params = mapOf(
+                            "mode" to if (fallbackHasSel) "WEB_FALLBACK_SELECTION_DEL" else "WEB_CHARACTER_KEYCODE_DEL",
+                            "reason" to "not_composing_word_in_web_editor",
+                            "deleteCount" to mDeleteCount,
+                            "fallbackSelectedLen" to (fallbackSel?.length ?: 0)
+                        ),
+                        stateBefore = stateBefore
+                    )
+                }
+                if (fallbackHasSel) {
                     mWordComposer.reset()
                     sendDownUpKeyEvent(KeyEvent.KEYCODE_DEL)
                     return
@@ -2063,6 +2435,18 @@ class InputLogic(
             }
 
             val fallbackSel = if (event.isKeyRepeat) null else mConnection.getSelectedText(0)
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_LOGIC",
+                    type = "DELETE_DECISION",
+                    params = mapOf(
+                        "mode" to if (!TextUtils.isEmpty(fallbackSel) || (!event.isKeyRepeat && mConnection.hasSelection())) "NONWEB_FALLBACK_SELECTION" else "NONWEB_CHARACTER",
+                        "reason" to "not_composing_word",
+                        "deleteCount" to mDeleteCount
+                    ),
+                    stateBefore = stateBefore
+                )
+            }
             if (!TextUtils.isEmpty(fallbackSel) || (!event.isKeyRepeat && mConnection.hasSelection())) {
                 mWordComposer.reset()
                 sendDownUpKeyEvent(KeyEvent.KEYCODE_DEL)
@@ -2614,7 +2998,11 @@ class InputLogic(
     }
 
     fun restartSuggestionsOnWordTouchedByCursor(settingsValues: SettingsValues) {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
         if (CjkInputManager.getInstance(mLatinIME).isCjkSubtypeActive(mLatinIME.richImm.currentSubtype)) {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent("INPUT_LOGIC", "RESUME_SUGGESTIONS", mapOf("outcome" to "skipped", "reason" to "cjk_active"))
+            }
             return
         }
         val currentKeyboardScript = settingsValues.mCurrentKeyboardScript
@@ -2626,6 +3014,18 @@ class InputLogic(
             || mConnection.hasSlowInputConnection()
             || mConnection.hasRecentLargeCommit()
         ) {
+            if (diagActive) {
+                val reason = when {
+                    !settingsValues.mSpacingAndPunctuations.mCurrentLanguageHasSpaces -> "language_no_spaces"
+                    !settingsValues.needsToLookupSuggestions() -> "no_suggestions_lookup"
+                    mInputLogicHandler.isInBatchInput() -> "in_batch_input"
+                    mConnection.hasSelection() -> "has_selection"
+                    mConnection.expectedSelectionStart < 0 -> "unknown_cursor"
+                    mConnection.hasSlowInputConnection() -> "slow_input_connection"
+                    else -> "recent_large_commit"
+                }
+                ImeDiagnosticsRecorder.recordEvent("INPUT_LOGIC", "RESUME_SUGGESTIONS", mapOf("outcome" to "skipped", "reason" to reason))
+            }
             mSuggestionStripViewAccessor.setNeutralSuggestionStrip()
             return
         }
@@ -2646,20 +3046,39 @@ class InputLogic(
         if (!mConnection.isCursorTouchingWord(
                 settingsValues.mSpacingAndPunctuations, !mConnection.hasSlowInputConnection(), readWebEditor = true)
         ) {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent("INPUT_LOGIC", "RESUME_SUGGESTIONS", mapOf("outcome" to "skipped", "reason" to "cursor_not_touching_word"))
+            }
             mWordComposer.setCapitalizedModeAtStartComposingTime(WordComposer.CAPS_MODE_OFF)
             mLatinIME.mHandler.postUpdateSuggestionStrip(SuggestedWords.INPUT_STYLE_RECORRECTION)
             mConnection.finishComposingText()
             return
         }
         val range = mConnection.getWordRangeAtCursor(settingsValues.mSpacingAndPunctuations, currentKeyboardScript)
-            ?: return
+            ?: run {
+                if (diagActive) {
+                    ImeDiagnosticsRecorder.recordEvent("INPUT_LOGIC", "RESUME_SUGGESTIONS", mapOf("outcome" to "skipped", "reason" to "word_range_null"))
+                }
+                return
+            }
         if (range.length() <= 0) {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent("INPUT_LOGIC", "RESUME_SUGGESTIONS", mapOf("outcome" to "skipped", "reason" to "word_range_empty"))
+            }
             mLatinIME.setNeutralSuggestionStrip()
             mConnection.finishComposingText()
             return
         }
-        if (range.mHasUrlSpans) return
+        if (range.mHasUrlSpans) {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent("INPUT_LOGIC", "RESUME_SUGGESTIONS", mapOf("outcome" to "skipped", "reason" to "has_url_spans"))
+            }
+            return
+        }
         if (!isResumableWord(settingsValues, range.mWord.toString())) {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent("INPUT_LOGIC", "RESUME_SUGGESTIONS", mapOf("outcome" to "skipped", "reason" to "not_resumable_word"))
+            }
             mSuggestionStripViewAccessor.setNeutralSuggestionStrip()
             mConnection.finishComposingText()
             return
@@ -2675,6 +3094,20 @@ class InputLogic(
         val wordEnd = expectedCursorPosition + range.getNumberOfCharsInWordAfterCursor()
         mResumedWordStart = wordStart
         mResumedWordEnd = wordEnd
+        if (ImeDiagnosticsRecorder.isRecording) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_LOGIC",
+                type = "RESUME_SUGGESTIONS",
+                params = mapOf(
+                    "outcome" to "resumed",
+                    "resumedRange" to "[$wordStart,$wordEnd]",
+                    "wordUtf16Len" to range.mWord.length,
+                    "wasComposingBefore" to mWordComposer.isComposingWord(),
+                    "wasBatchBefore" to mWordComposer.isBatchMode()
+                ),
+                stateBefore = captureInternalStateSnapshot()
+            )
+        }
         val suggestions = ArrayList<SuggestedWordInfo>()
         val typedWordString = range.mWord.toString()
         val typedWordInfo = SuggestedWordInfo(
@@ -2910,6 +3343,8 @@ class InputLogic(
         newSelEnd: Int,
         clearSuggestionStrip: Boolean
     ) {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        val stateBefore = if (diagActive) captureInternalStateSnapshot() else null
         val shouldFinishComposition = mWordComposer.isComposingWord()
         resetComposingState(true /* alsoResetLastComposedWord */)
         if (clearSuggestionStrip) {
@@ -2917,15 +3352,46 @@ class InputLogic(
             mSuggestedWords = SuggestedWords.getEmptyInstance()
         }
         mConnection.resetCachesUponCursorMoveAndReturnSuccess(newSelStart, newSelEnd, shouldFinishComposition)
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_LOGIC",
+                type = "COMPOSING_STATE_RESET",
+                params = mapOf(
+                    "origin" to "resetEntireInputState",
+                    "wasComposing" to shouldFinishComposition,
+                    "wasBatchMode" to (stateBefore?.isBatchMode ?: false),
+                    "newSel" to "[$newSelStart,$newSelEnd]",
+                    "clearSuggestionStrip" to clearSuggestionStrip
+                ),
+                stateBefore = stateBefore,
+                stateAfter = captureInternalStateSnapshot()
+            )
+        }
     }
 
     internal fun resetComposingState(alsoResetLastComposedWord: Boolean) {
+        val diagActive = ImeDiagnosticsRecorder.isRecording && mWordComposer.isComposingWord()
+        val stateBefore = if (diagActive) captureInternalStateSnapshot() else null
         mWordComposer.reset()
         if (alsoResetLastComposedWord) {
             mLastComposedWord = LastComposedWord.NOT_A_COMPOSED_WORD
         }
         mResumedWordStart = -1
         mResumedWordEnd = -1
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_LOGIC",
+                type = "COMPOSING_STATE_RESET",
+                params = mapOf(
+                    "origin" to "resetComposingState",
+                    "alsoResetLastComposedWord" to alsoResetLastComposedWord,
+                    "wasBatchMode" to (stateBefore?.isBatchMode ?: false),
+                    "wordUtf16LenBefore" to (stateBefore?.wordUtf16Len ?: 0)
+                ),
+                stateBefore = stateBefore,
+                stateAfter = captureInternalStateSnapshot()
+            )
+        }
     }
 
     private fun getDictionaryFacilitatorLocale(): Locale {
@@ -3010,10 +3476,30 @@ class InputLogic(
         suggestedWords: SuggestedWords,
         keyboardSwitcher: KeyboardSwitcher
     ) {
+        val diagActive = ImeDiagnosticsRecorder.isRecording
         val rawBatchInputText = if (suggestedWords.isEmpty) null else suggestedWords.getWord(0)
         if (rawBatchInputText.isNullOrEmpty()) {
+            if (diagActive) {
+                ImeDiagnosticsRecorder.recordEvent(
+                    source = "INPUT_LOGIC",
+                    type = "GESTURE_INPUT_FINISHED",
+                    params = mapOf("emptyResult" to true)
+                )
+            }
             return
         }
+        val actionId = if (diagActive) {
+            ImeDiagnosticsRecorder.beginAction(
+                source = "INPUT_LOGIC",
+                type = "GESTURE_INPUT_FINISHED",
+                params = mapOf(
+                    "word" to ImeDiagnosticsRecorder.textSummary(rawBatchInputText),
+                    "suggestionsCount" to suggestedWords.size(),
+                    "autospaceAfterGesture" to settingsValues.mAutospaceAfterGestureTyping
+                ),
+                state = captureInternalStateSnapshot()
+            )
+        } else 0
         val isLiveStyle = UnicodeStyleEngine.isLiveStyleActive() && UnicodeStyleEngine.isLiveStyleAllowed(getCurrentInputEditorInfo())
         val batchInputText = if (isLiveStyle) {
             val styleId = UnicodeStyleEngine.activeLiveStyleId
@@ -3035,6 +3521,19 @@ class InputLogic(
         }
         if (settingsValues.mAutospaceAfterGestureTyping) {
             mSpaceState = SpaceState.PHANTOM
+        }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_LOGIC",
+                type = "GESTURE_INPUT_COMMITTED_COMPOSING",
+                params = mapOf("word" to ImeDiagnosticsRecorder.textSummary(batchInputText)),
+                stateAfter = captureInternalStateSnapshot(),
+                actionId = actionId
+            )
+            ImeDiagnosticsRecorder.scheduleExtendedSnapshots(
+                triggerActionId = actionId,
+                triggerType = "GESTURE_INPUT_FINISHED"
+            ) { mConnection.captureExtendedSnapshot() }
         }
         keyboardSwitcher.requestUpdatingShiftState(
             getCurrentAutoCapsState(settingsValues),
@@ -3118,6 +3617,19 @@ class InputLogic(
                     if (isRevertedShortcut(result.matchedString)) {
                         // Skip re-expanding
                     } else {
+                        if (ImeDiagnosticsRecorder.isRecording) {
+                            ImeDiagnosticsRecorder.recordEvent(
+                                source = "INPUT_LOGIC",
+                                type = "TEXT_EXPANDER_MATCH",
+                                params = mapOf(
+                                    "origin" to "commitChosenWord",
+                                    "matchedLen" to result.matchedString.length,
+                                    "prefixLen" to result.prefixLength,
+                                    "expandedLen" to result.expandedText.length,
+                                    "hasImage" to (result.imageUri != null)
+                                )
+                            )
+                        }
                         mConnection.commitText(getTextWithSuggestionSpan(mLatinIME, chosenWord, mSuggestedWords, getDictionaryFacilitatorLocale()), 1)
                         mConnection.deleteTextBeforeCursor(result.prefixLength + chosenWord.length)
                         if (result.imageUri != null) {
@@ -3151,11 +3663,30 @@ class InputLogic(
             Log.d(TAG, "commitChosenWord() : NgramContext = $ngramContext")
             startTimeMillis = System.currentTimeMillis()
         }
+        val diagActive = ImeDiagnosticsRecorder.isRecording
+        var usedResumedSelection = false
         if (mWordComposer.isResumed() && mResumedWordStart >= 0 && mResumedWordEnd > mResumedWordStart) {
             if (!mConnection.hasComposingText() || AppQuirksManager.shouldUseSelectionForWordReplacement(mLatinIME.currentInputEditorInfo?.packageName)) {
+                usedResumedSelection = true
                 mConnection.finishComposingText()
                 mConnection.setSelection(mResumedWordStart, mResumedWordEnd)
             }
+        }
+        if (diagActive) {
+            ImeDiagnosticsRecorder.recordEvent(
+                source = "INPUT_LOGIC",
+                type = "COMMIT_CHOSEN_WORD",
+                params = mapOf(
+                    "commitType" to commitType,
+                    "word" to ImeDiagnosticsRecorder.textSummary(chosenWordWithSuggestions),
+                    "separator" to ImeDiagnosticsRecorder.textSummary(separatorString),
+                    "isResumed" to mWordComposer.isResumed(),
+                    "resumedRange" to "[$mResumedWordStart,$mResumedWordEnd]",
+                    "usedResumedSelection" to usedResumedSelection,
+                    "wasBatchMode" to mWordComposer.isBatchMode()
+                ),
+                stateBefore = captureInternalStateSnapshot()
+            )
         }
         mConnection.commitText(chosenWordWithSuggestions, 1)
         mResumedWordStart = -1
