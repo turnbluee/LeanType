@@ -30,6 +30,7 @@ import helium314.keyboard.latin.common.Constants
 import helium314.keyboard.latin.common.StringUtils
 import helium314.keyboard.latin.dictionary.Dictionary
 import helium314.keyboard.latin.settings.Settings
+import helium314.keyboard.latin.utils.prefs
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Before
@@ -322,6 +323,7 @@ class ImeDiagnosticsTest {
     fun tearDown() {
         ImeDiagnosticsRecorder.resetForTest()
         ImeDiagnosticsExporter.clearAllSessions(context)
+        context.prefs().edit().remove(Settings.PREF_DELETE_SWIPE_WORD_BY_WORD).commit()
     }
 
     private fun firefoxEditorInfo(
@@ -417,9 +419,13 @@ class ImeDiagnosticsTest {
     @Test
     fun passiveModeDoesNotAlterInputConnectionTraceOrEditorText() {
         fun runSequence(recordPassive: Boolean): Pair<List<String>, String> {
+            // Advance past RichInputConnection's 100ms web-editor requestCursorUpdates throttle
+            // so both runs start from identical timer state.
+            shadowOf(android.os.Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
             fakeIc.setState("")
             fakeIc.clearTrace()
             startEditorSession(firefoxEditorInfo())
+            shadowOf(android.os.Looper.getMainLooper()).idleFor(Duration.ofMillis(200))
             val sessionFile = if (recordPassive) configureAndStartRecording(level = DiagnosticLevel.PASSIVE) else null
             fakeIc.clearTrace()
 
@@ -523,6 +529,7 @@ class ImeDiagnosticsTest {
 
     @Test
     fun scenario5_selectionCollapsedDuringDeleteSwipeProducesNoOpAndLogsReason() {
+        context.prefs().edit().putBoolean(Settings.PREF_DELETE_SWIPE_WORD_BY_WORD, true).commit()
         fakeIc.setState("привет", selS = 6, selE = 6)
         fakeIc.collapseSelectionOnSetSelection = true
         fakeIc.autoDispatchSelectionUpdate = { oldS, oldE, newS, newE, cs, ce ->
