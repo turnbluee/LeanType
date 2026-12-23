@@ -649,6 +649,11 @@ object AppUpgrade {
                 prefs.edit { remove(Settings.PREF_POPUP_KEYS_ORDER) }
             }
         }
+        // Preserve legacy Gemini behavior (no thinkingConfig) when upgrading an existing install
+        // until the user explicitly chooses a Thinking Level.
+        if (oldVersion > 0 && !prefs.contains(Settings.PREF_GEMINI_THINKING_LEVEL)) {
+            prefs.edit { putBoolean(Settings.PREF_GEMINI_PRESERVE_LEGACY_THINKING, true) }
+        }
         upgradeToolbarPrefs(prefs)
         LayoutUtilsCustom.onLayoutFileChanged() // just to be sure
         prefs.edit { putInt(Settings.PREF_VERSION_CODE, BuildConfig.VERSION_CODE) }

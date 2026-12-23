@@ -5,6 +5,7 @@
 package helium314.keyboard.settings.screens
 
 import android.content.Context
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.material3.Button
 import androidx.compose.foundation.layout.Column
@@ -20,17 +21,23 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -42,6 +49,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TransformedText
 import androidx.compose.ui.text.input.VisualTransformation
@@ -50,13 +58,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.foundation.ScrollState
 import androidx.core.content.edit
+import helium314.keyboard.latin.BuildConfig
 import helium314.keyboard.latin.R
+import helium314.keyboard.latin.ai.CustomThinkingLevelSetting
+import helium314.keyboard.latin.ai.GeminiCustomKeyOverrides
+import helium314.keyboard.latin.ai.GeminiModelCapabilities
+import helium314.keyboard.latin.ai.GeminiSettingsStore
+import helium314.keyboard.latin.ai.GeminiThinkingLevel
+import helium314.keyboard.latin.ai.ThinkingSupportMode
 import helium314.keyboard.latin.common.Constants.Separators
+import helium314.keyboard.latin.settings.Defaults
 import helium314.keyboard.latin.settings.Settings
+import helium314.keyboard.latin.utils.ProofreadService
 import helium314.keyboard.latin.utils.ToolbarKey
 import helium314.keyboard.latin.utils.defaultToolbarPref
 import helium314.keyboard.latin.utils.prefs
 import helium314.keyboard.settings.SearchScreen
+import helium314.keyboard.settings.dialogs.ListPickerDialog
 import helium314.keyboard.settings.dialogs.TextInputDialog
 import helium314.keyboard.settings.preferences.SwitchPreference
 
@@ -257,6 +275,7 @@ fun ConfigCustomAIKeyScreen(
     var customText by remember { mutableStateOf(initialCustomText) }
     var tagText by remember { mutableStateOf(initialTag) }
     var selectedKeywords by remember { mutableStateOf(initialKeywords) }
+    var geminiOverrides by remember { mutableStateOf(GeminiSettingsStore.getCustomKeyOverrides(prefs, index)) }
 
 
     val keywordDescriptions = mapOf(
@@ -301,6 +320,7 @@ fun ConfigCustomAIKeyScreen(
                                 putString(prefKey, finalPrompt)
                                 putString("pref_custom_ai_tag_$index", tagText.trim())
                             }
+                            GeminiSettingsStore.saveCustomKeyOverrides(prefs, index, geminiOverrides)
                             updateToolbarKeyStatus(context, keyEnum, finalPrompt.isNotEmpty())
                             onClickBack()
                         }
@@ -333,6 +353,7 @@ fun ConfigCustomAIKeyScreen(
                                     remove(prefKey)
                                     remove("pref_custom_ai_tag_$index")
                                 }
+                                GeminiSettingsStore.clearCustomKeyOverrides(prefs, index)
                                 updateToolbarKeyStatus(context, keyEnum, false)
                                 onClickBack()
                             },
@@ -357,6 +378,7 @@ fun ConfigCustomAIKeyScreen(
                                 putString(prefKey, finalPrompt)
                                 putString("pref_custom_ai_tag_$index", tagText.trim())
                             }
+                            GeminiSettingsStore.saveCustomKeyOverrides(prefs, index, geminiOverrides)
                             updateToolbarKeyStatus(context, keyEnum, finalPrompt.isNotEmpty())
                             onClickBack()
                         },
@@ -472,7 +494,436 @@ fun ConfigCustomAIKeyScreen(
                 }
             }
 
+            if (BuildConfig.FLAVOR == "standard" || BuildConfig.FLAVOR == "standardfull") {
+                CustomAIKeyAdvancedSection(
+                    context = context,
+                    overrides = geminiOverrides,
+                    onOverridesChanged = { geminiOverrides = it }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
         }
+    }
+}
+
+@Composable
+private fun CustomAIKeyAdvancedSection(
+    context: Context,
+    overrides: GeminiCustomKeyOverrides,
+    onOverridesChanged: (GeminiCustomKeyOverrides) -> Unit
+) {
+    val prefs = context.prefs()
+    val service = remember(context) { ProofreadService(context) }
+    val globalProvider = remember(context) { service.getProvider() }
+    val globalModel = remember(context) { service.getModelName() }
+    val globalMaxTokens = remember(context) {
+        prefs.getInt(Settings.PREF_CLOUD_AI_MAX_TOKENS, Defaults.PREF_CLOUD_AI_MAX_TOKENS)
+    }
+    val globalTempPref = remember(context) { GeminiSettingsStore.getGlobalTemperaturePref(prefs) }
+
+    val effectiveModel = overrides.model?.takeIf { it.isNotBlank() } ?: globalModel
+    val modelCaps = remember(effectiveModel) { GeminiModelCapabilities.forModel(effectiveModel) }
+    val globalThinkingForModel = remember(effectiveModel) {
+        GeminiSettingsStore.getGlobalThinkingLevel(prefs, effectiveModel)
+    }
+
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    var availableModels by remember { mutableStateOf(ProofreadService.AVAILABLE_MODELS) }
+    var modelsLoading by remember { mutableStateOf(false) }
+    var modelsFetched by remember { mutableStateOf(false) }
+
+    LaunchedEffect(expanded) {
+        if (expanded && !modelsFetched) {
+            modelsLoading = true
+            val fetched = service.fetchAvailableModels(ProofreadService.AIProvider.GEMINI)
+            if (fetched.isNotEmpty()) {
+                availableModels = fetched
+            }
+            modelsLoading = false
+            modelsFetched = true
+        }
+    }
+
+    var showModelDialog by rememberSaveable { mutableStateOf(false) }
+    var showCustomModelDialog by rememberSaveable { mutableStateOf(false) }
+    var showThinkingDialog by rememberSaveable { mutableStateOf(false) }
+    var showMaxTokensDialog by rememberSaveable { mutableStateOf(false) }
+    var showCustomTokensDialog by rememberSaveable { mutableStateOf(false) }
+    var showTempDialog by rememberSaveable { mutableStateOf(false) }
+    var showCustomTempDialog by rememberSaveable { mutableStateOf(false) }
+
+    fun thinkingLevelLabel(level: GeminiThinkingLevel): String = when (level) {
+        GeminiThinkingLevel.DEFAULT -> context.getString(R.string.gemini_thinking_level_default)
+        GeminiThinkingLevel.MINIMAL -> context.getString(R.string.gemini_thinking_level_minimal)
+        GeminiThinkingLevel.LOW -> context.getString(R.string.gemini_thinking_level_low)
+        GeminiThinkingLevel.MEDIUM -> context.getString(R.string.gemini_thinking_level_medium)
+        GeminiThinkingLevel.HIGH -> context.getString(R.string.gemini_thinking_level_high)
+    }
+
+    fun customThinkingLabel(setting: CustomThinkingLevelSetting): String = when (setting) {
+        CustomThinkingLevelSetting.INHERIT ->
+            context.getString(R.string.custom_ai_inherit_global_with_value, thinkingLevelLabel(globalThinkingForModel))
+        CustomThinkingLevelSetting.DEFAULT -> context.getString(R.string.gemini_thinking_level_default)
+        CustomThinkingLevelSetting.MINIMAL -> context.getString(R.string.gemini_thinking_level_minimal)
+        CustomThinkingLevelSetting.LOW -> context.getString(R.string.gemini_thinking_level_low)
+        CustomThinkingLevelSetting.MEDIUM -> context.getString(R.string.gemini_thinking_level_medium)
+        CustomThinkingLevelSetting.HIGH -> context.getString(R.string.gemini_thinking_level_high)
+    }
+
+    fun tempLabel(tempPref: String): String = when {
+        tempPref == GeminiSettingsStore.TEMP_INHERIT -> {
+            val globalDesc = if (globalTempPref == GeminiSettingsStore.TEMP_API_DEFAULT) {
+                context.getString(R.string.gemini_temperature_api_default)
+            } else {
+                globalTempPref
+            }
+            context.getString(R.string.custom_ai_inherit_global_with_value, globalDesc)
+        }
+        tempPref == GeminiSettingsStore.TEMP_API_DEFAULT ->
+            context.getString(R.string.gemini_temperature_api_default)
+        else -> tempPref
+    }
+
+    OutlinedCard(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.custom_ai_advanced_section_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (overrides.hasAnyOverride()) {
+                            stringResource(R.string.custom_ai_advanced_section_summary_custom)
+                        } else {
+                            stringResource(R.string.custom_ai_advanced_section_summary_default)
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (overrides.hasAnyOverride()) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+                Icon(
+                    painter = painterResource(R.drawable.ic_arrow_right),
+                    contentDescription = null,
+                    modifier = Modifier
+                        .size(20.dp)
+                        .rotate(if (expanded) 90f else 0f),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (expanded) {
+                HorizontalDivider()
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (globalProvider != ProofreadService.AIProvider.GEMINI) {
+                        Text(
+                            text = stringResource(R.string.custom_ai_advanced_gemini_only_note),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(vertical = 4.dp)
+                        )
+                    }
+
+                    // 1. Model
+                    AdvancedSettingRow(
+                        title = stringResource(R.string.custom_ai_advanced_model),
+                        value = overrides.model?.takeIf { it.isNotBlank() }
+                            ?: stringResource(R.string.custom_ai_inherit_global_with_value, globalModel),
+                        onClick = { showModelDialog = true }
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    // 2. Thinking Level
+                    val thinkingValueDesc = when (modelCaps.thinkingMode) {
+                        ThinkingSupportMode.THINKING_LEVEL -> customThinkingLabel(overrides.thinkingLevel)
+                        ThinkingSupportMode.THINKING_BUDGET_ONLY ->
+                            context.getString(R.string.gemini_thinking_budget_only_summary, effectiveModel)
+                        ThinkingSupportMode.NONE ->
+                            context.getString(R.string.gemini_thinking_unsupported_summary, effectiveModel)
+                    }
+                    AdvancedSettingRow(
+                        title = stringResource(R.string.custom_ai_advanced_thinking_level),
+                        value = thinkingValueDesc,
+                        enabled = modelCaps.thinkingMode == ThinkingSupportMode.THINKING_LEVEL,
+                        onClick = { showThinkingDialog = true }
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    // 3. Max Output Tokens
+                    val tokensValueDesc = overrides.maxOutputTokens?.let {
+                        context.getString(R.string.gemini_tokens_format, it)
+                    } ?: context.getString(
+                        R.string.custom_ai_inherit_global_with_value,
+                        context.getString(R.string.gemini_tokens_format, globalMaxTokens)
+                    )
+                    AdvancedSettingRow(
+                        title = stringResource(R.string.custom_ai_advanced_max_tokens),
+                        value = tokensValueDesc,
+                        onClick = { showMaxTokensDialog = true }
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    // 4. Temperature
+                    val tempValueDesc = if (!modelCaps.supportsTemperature) {
+                        context.getString(R.string.gemini_temperature_unsupported_summary, effectiveModel)
+                    } else {
+                        tempLabel(overrides.temperaturePref)
+                    }
+                    AdvancedSettingRow(
+                        title = stringResource(R.string.custom_ai_advanced_temperature),
+                        value = tempValueDesc,
+                        enabled = modelCaps.supportsTemperature,
+                        onClick = { showTempDialog = true }
+                    )
+
+                    if (overrides.hasAnyOverride()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(onClick = { onOverridesChanged(GeminiCustomKeyOverrides()) }) {
+                                Text(stringResource(R.string.custom_ai_advanced_reset))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Dialog 1: Model picker
+    if (showModelDialog) {
+        val inheritVal = "__inherit_model__"
+        val customVal = "__custom_model__"
+        val modelList = buildList {
+            add(context.getString(R.string.custom_ai_inherit_global) to inheritVal)
+            val saved = overrides.model?.trim().orEmpty()
+            val merged = if (saved.isNotEmpty() && saved !in availableModels) {
+                listOf(saved) + availableModels
+            } else {
+                availableModels
+            }
+            merged.forEach { add(it to it) }
+            add(context.getString(R.string.gemini_model_custom_option) to customVal)
+        }
+        val selectedVal = overrides.model?.takeIf { it.isNotBlank() } ?: inheritVal
+        ListPickerDialog(
+            onDismissRequest = { showModelDialog = false },
+            items = modelList,
+            onItemSelected = { chosen ->
+                showModelDialog = false
+                when (chosen.second) {
+                    inheritVal -> onOverridesChanged(overrides.copy(model = null))
+                    customVal -> showCustomModelDialog = true
+                    else -> onOverridesChanged(overrides.copy(model = chosen.second))
+                }
+            },
+            selectedItem = modelList.firstOrNull { it.second == selectedVal },
+            title = {
+                Column {
+                    Text(stringResource(R.string.custom_ai_advanced_model))
+                    if (modelsLoading) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
+                    }
+                }
+            },
+            getItemName = { it.first },
+            allowSearch = true
+        )
+    }
+
+    if (showCustomModelDialog) {
+        TextInputDialog(
+            onDismissRequest = { showCustomModelDialog = false },
+            onConfirmed = { input ->
+                val trimmed = input.trim().removePrefix("models/")
+                if (trimmed.isNotEmpty()) {
+                    onOverridesChanged(overrides.copy(model = trimmed))
+                }
+                showCustomModelDialog = false
+            },
+            title = { Text(stringResource(R.string.custom_ai_advanced_model)) },
+            textInputLabel = { Text(stringResource(R.string.gemini_model_custom_hint)) },
+            initialText = overrides.model ?: effectiveModel,
+            checkTextValid = { it.trim().isNotEmpty() }
+        )
+    }
+
+    // Dialog 2: Thinking Level picker (distinguishes Inherit vs Default)
+    if (showThinkingDialog && modelCaps.thinkingMode == ThinkingSupportMode.THINKING_LEVEL) {
+        val options = buildList {
+            add(context.getString(R.string.custom_ai_inherit_global) to CustomThinkingLevelSetting.INHERIT)
+            modelCaps.supportedThinkingLevels.forEach { level ->
+                val customSetting = when (level) {
+                    GeminiThinkingLevel.DEFAULT -> CustomThinkingLevelSetting.DEFAULT
+                    GeminiThinkingLevel.MINIMAL -> CustomThinkingLevelSetting.MINIMAL
+                    GeminiThinkingLevel.LOW -> CustomThinkingLevelSetting.LOW
+                    GeminiThinkingLevel.MEDIUM -> CustomThinkingLevelSetting.MEDIUM
+                    GeminiThinkingLevel.HIGH -> CustomThinkingLevelSetting.HIGH
+                }
+                add(thinkingLevelLabel(level) to customSetting)
+            }
+        }
+        ListPickerDialog(
+            onDismissRequest = { showThinkingDialog = false },
+            items = options,
+            onItemSelected = { chosen ->
+                showThinkingDialog = false
+                onOverridesChanged(overrides.copy(thinkingLevel = chosen.second))
+            },
+            selectedItem = options.firstOrNull { it.second == overrides.thinkingLevel } ?: options.first(),
+            title = { Text(stringResource(R.string.custom_ai_advanced_thinking_level)) },
+            getItemName = { it.first },
+            allowSearch = false
+        )
+    }
+
+    // Dialog 3: Max Output Tokens picker
+    if (showMaxTokensDialog) {
+        val inheritTokens = 0
+        val customTokens = -1
+        val presets = listOf(512, 1024, 2048, 4096, 8192)
+        val items = buildList {
+            add(context.getString(R.string.custom_ai_inherit_global) to inheritTokens)
+            presets.forEach { count ->
+                add(context.getString(R.string.gemini_tokens_format, count) to count)
+            }
+            add(context.getString(R.string.cloud_ai_max_tokens_custom_option) to customTokens)
+        }
+        val currentVal = overrides.maxOutputTokens ?: inheritTokens
+        ListPickerDialog(
+            onDismissRequest = { showMaxTokensDialog = false },
+            items = items,
+            onItemSelected = { chosen ->
+                showMaxTokensDialog = false
+                when (chosen.second) {
+                    inheritTokens -> onOverridesChanged(overrides.copy(maxOutputTokens = null))
+                    customTokens -> showCustomTokensDialog = true
+                    else -> onOverridesChanged(overrides.copy(maxOutputTokens = chosen.second))
+                }
+            },
+            selectedItem = items.firstOrNull { it.second == currentVal } ?: items.last(),
+            title = { Text(stringResource(R.string.custom_ai_advanced_max_tokens)) },
+            getItemName = { it.first },
+            allowSearch = false
+        )
+    }
+
+    if (showCustomTokensDialog) {
+        TextInputDialog(
+            onDismissRequest = { showCustomTokensDialog = false },
+            onConfirmed = { text ->
+                val value = text.trim().toIntOrNull()
+                if (value != null && value > 0) {
+                    onOverridesChanged(overrides.copy(maxOutputTokens = value))
+                }
+                showCustomTokensDialog = false
+            },
+            title = { Text(stringResource(R.string.custom_ai_advanced_max_tokens)) },
+            initialText = overrides.maxOutputTokens?.toString() ?: "",
+            keyboardType = KeyboardType.Number,
+            checkTextValid = { (it.trim().toIntOrNull() ?: 0) > 0 }
+        )
+    }
+
+    // Dialog 4: Temperature picker
+    if (showTempDialog && modelCaps.supportsTemperature) {
+        val customTempVal = "__custom_temp__"
+        val items = buildList {
+            add(context.getString(R.string.custom_ai_inherit_global) to GeminiSettingsStore.TEMP_INHERIT)
+            add(context.getString(R.string.gemini_temperature_api_default) to GeminiSettingsStore.TEMP_API_DEFAULT)
+            GeminiSettingsStore.TEMPERATURE_PRESETS.forEach { preset ->
+                add(preset to preset)
+            }
+            add(context.getString(R.string.gemini_temperature_custom_option) to customTempVal)
+        }
+        ListPickerDialog(
+            onDismissRequest = { showTempDialog = false },
+            items = items,
+            onItemSelected = { chosen ->
+                showTempDialog = false
+                if (chosen.second == customTempVal) {
+                    showCustomTempDialog = true
+                } else {
+                    onOverridesChanged(overrides.copy(temperaturePref = chosen.second))
+                }
+            },
+            selectedItem = items.firstOrNull { it.second == overrides.temperaturePref } ?: items.last(),
+            title = { Text(stringResource(R.string.custom_ai_advanced_temperature)) },
+            getItemName = { it.first },
+            allowSearch = false
+        )
+    }
+
+    if (showCustomTempDialog) {
+        TextInputDialog(
+            onDismissRequest = { showCustomTempDialog = false },
+            onConfirmed = { input ->
+                val parsed = GeminiSettingsStore.parseTemperature(input)
+                if (parsed != null) {
+                    onOverridesChanged(overrides.copy(temperaturePref = GeminiSettingsStore.formatTemperature(parsed)))
+                }
+                showCustomTempDialog = false
+            },
+            title = { Text(stringResource(R.string.custom_ai_advanced_temperature)) },
+            textInputLabel = { Text(stringResource(R.string.gemini_temperature_custom_hint)) },
+            initialText = if (overrides.temperaturePref == GeminiSettingsStore.TEMP_INHERIT ||
+                overrides.temperaturePref == GeminiSettingsStore.TEMP_API_DEFAULT
+            ) "" else overrides.temperaturePref,
+            keyboardType = KeyboardType.Decimal,
+            checkTextValid = { GeminiSettingsStore.parseTemperature(it) != null }
+        )
+    }
+}
+
+@Composable
+private fun AdvancedSettingRow(
+    title: String,
+    value: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    val alpha = if (enabled) 1f else 0.45f
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 10.dp)
+    ) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.bodyLarge,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = alpha)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha)
+        )
     }
 }
 

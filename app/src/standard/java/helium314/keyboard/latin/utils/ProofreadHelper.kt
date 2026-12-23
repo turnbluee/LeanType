@@ -538,13 +538,21 @@ object ProofreadHelper {
         onSuccess: (String) -> Unit,
         onError: (String) -> Unit
     ) {
+        val customKeyIndex = helium314.keyboard.latin.ai.GeminiSettingsStore.extractCustomKeyIndex(toolbarKey)
         performAsyncOperation(
             context = context,
             text = text,
             noTextErrorResId = R.string.proofread_no_text,
             errorResId = R.string.proofread_error,
             loadingKey = toolbarKey ?: ToolbarKey.PROOFREAD,
-            apiCall = { service -> service.proofread(text, overridePrompt = prompt, showThinking = showThinking) },
+            apiCall = { service ->
+                service.proofread(
+                    text = text,
+                    overridePrompt = prompt,
+                    showThinking = showThinking,
+                    customKeyIndex = customKeyIndex
+                )
+            },
             onSuccess = onSuccess,
             onError = onError,
             allowEmptyInput = true

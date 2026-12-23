@@ -22,6 +22,13 @@ import com.leanbitlab.leantype.voice.VoiceConstants
 import helium314.keyboard.keyboard.KeyboardSwitcher
 import helium314.keyboard.latin.R
 import helium314.keyboard.latin.RichInputMethodManager
+import helium314.keyboard.latin.ai.GeminiApiClient
+import helium314.keyboard.latin.ai.GeminiApiException
+import helium314.keyboard.latin.ai.GeminiDiagnosticsStore
+import helium314.keyboard.latin.ai.GeminiSettingsStore
+import helium314.keyboard.latin.ai.GeminiThinkingLevel
+import helium314.keyboard.latin.ai.ResolvedGeminiConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -135,13 +142,14 @@ class ProofreadService(private val context: Context) {
 
     private fun fetchGeminiModels(): List<String> {
         val apiKey = getApiKey() ?: return AVAILABLE_MODELS
-        val urlString = context.getString(R.string.config_gemini_models_endpoint, apiKey)
-        val url = URL(urlString)
+        val baseUrl = context.getString(R.string.config_gemini_models_endpoint, "").substringBefore("?")
+        val url = URL(baseUrl)
         val connection = url.openConnection() as HttpURLConnection
         return try {
             connection.connectTimeout = 5000
             connection.readTimeout = 5000
             connection.requestMethod = "GET"
+            connection.setRequestProperty("x-goog-api-key", apiKey)
             connection.setRequestProperty("User-Agent", "LeanType/1.0")
             connection.connect()
             if (connection.responseCode == 200) {
@@ -159,7 +167,7 @@ class ProofreadService(private val context: Context) {
                 AVAILABLE_MODELS
             }
         } catch (e: Exception) {
-            Log.e("ProofreadService", "Failed to fetch Gemini models", e)
+            Log.e("ProofreadService", "Failed to fetch Gemini models: ${GeminiApiClient.sanitizeForLog(e.message, apiKey)}")
             AVAILABLE_MODELS
         } finally {
             connection.disconnect()
@@ -376,37 +384,39 @@ class ProofreadService(private val context: Context) {
             )
         }
 
-        try {
-            val model = GenerativeModel(
-                modelName = getModelName(),
-                apiKey = apiKey,
-                generationConfig = generationConfig {
-                    temperature = 0.1f
-                    maxOutputTokens = 50
-                }
-            )
-            
-            val response = model.generateContent("Say 'OK' if you can read this.")
-            val text = response.text?.trim()
-            
-            if (text.isNullOrBlank()) {
-                Result.failure(ProofreadException("Empty response from API"))
-            } else {
-                Result.success(context.getString(R.string.gemini_api_key_valid))
+        val resolved = GeminiSettingsStore.resolveRequestConfig(context.prefs(), getModelName(), null)
+        val testConfig = resolved.copy(maxOutputTokens = 64)
+        val result = geminiApiClient.generateContent(
+            apiKey = apiKey,
+            prompt = "Say 'OK' if you can read this.",
+            config = testConfig,
+            showThinking = false
+        )
+        result.fold(
+            onSuccess = { Result.success(context.getString(R.string.gemini_api_key_valid)) },
+            onFailure = { error ->
+                val detail = if (error is GeminiApiException) error.apiError.userMessage
+                else GeminiApiClient.sanitizeForLog(error.message, apiKey) ?: "Unknown error"
+                Log.e("ProofreadService", "API key test failed: $detail")
+                Result.failure(ProofreadException(detail))
             }
-        } catch (e: Exception) {
-            Log.e("ProofreadService", "API key test failed", e)
-            Result.failure(ProofreadException(e.message ?: "Unknown error"))
-        }
+        )
     }
 
     /**
      * Proofreads the given text using the selected AI provider.
      * @param text The text to proofread
      * @param overridePrompt Optional custom prompt to use instead of the default proofreading prompt
+     * @param showThinking Whether to include model reasoning in the returned output
+     * @param customKeyIndex Optional stable index (1..10) of the Custom AI Key that triggered this request
      * @return Result containing the proofread text or an error
      */
-    suspend fun proofread(text: String, overridePrompt: String? = null, showThinking: Boolean = false): Result<String> = withContext(Dispatchers.IO) {
+    suspend fun proofread(
+        text: String,
+        overridePrompt: String? = null,
+        showThinking: Boolean = false,
+        customKeyIndex: Int? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
         if (text.isBlank() && overridePrompt == null) {
             return@withContext Result.failure(
                 ProofreadException(context.getString(R.string.proofread_no_text))
@@ -414,7 +424,7 @@ class ProofreadService(private val context: Context) {
         }
 
         when (getProvider()) {
-            AIProvider.GEMINI -> geminiProofread(text, overridePrompt)
+            AIProvider.GEMINI -> geminiProofread(text, overridePrompt, showThinking, customKeyIndex)
             AIProvider.GROQ, AIProvider.OPENAI -> huggingFaceProofread(text, overridePrompt, showThinking)
         }
     }
@@ -439,7 +449,12 @@ class ProofreadService(private val context: Context) {
 
     // ======================== Gemini Implementation ========================
 
-    private suspend fun geminiProofread(text: String, overridePrompt: String?): Result<String> {
+    private suspend fun geminiProofread(
+        text: String,
+        overridePrompt: String?,
+        showThinking: Boolean = false,
+        customKeyIndex: Int? = null
+    ): Result<String> {
         val apiKey = getApiKey()
         if (apiKey.isNullOrBlank()) {
             return Result.failure(
@@ -447,55 +462,76 @@ class ProofreadService(private val context: Context) {
             )
         }
 
-        return try {
-            val model = GenerativeModel(
-                modelName = getModelName(),
-                apiKey = apiKey,
-                generationConfig = generationConfig {
-                    temperature = 0.1f
-                    topK = 1
-                    topP = 0.95f
-                    maxOutputTokens = 8192
-                },
-                safetySettings = listOf(
-                    SafetySetting(HarmCategory.HARASSMENT, BlockThreshold.NONE),
-                    SafetySetting(HarmCategory.HATE_SPEECH, BlockThreshold.NONE),
-                    SafetySetting(HarmCategory.SEXUALLY_EXPLICIT, BlockThreshold.NONE),
-                    SafetySetting(HarmCategory.DANGEROUS_CONTENT, BlockThreshold.NONE)
-                )
-            )
+        val prefs = context.prefs()
+        val config = GeminiSettingsStore.resolveRequestConfig(
+            prefs = prefs,
+            globalModel = getModelName(),
+            customKeyIndex = customKeyIndex
+        )
 
-            // If overridePrompt is set, use it directly (relaxed mode for Custom Keys)
-            // Otherwise use the strict proofreading prompt
-            val fullInput = if (overridePrompt != null) {
-                if (text.isNotBlank()) {
-                    "$overridePrompt\n\n$text"
-                } else {
-                    overridePrompt
-                }
+        // If overridePrompt is set, use it directly (relaxed mode for Custom Keys)
+        // Otherwise use the strict proofreading prompt
+        val fullInput = if (overridePrompt != null) {
+            if (text.isNotBlank()) {
+                "$overridePrompt\n\n$text"
             } else {
-                getProofreadPrompt(text)
+                overridePrompt
             }
-            
-            val response = model.generateContent(fullInput)
-            val finishReason = response.candidates.firstOrNull()?.finishReason?.name ?: ""
-            if (finishReason.contains("MAX_TOKENS", ignoreCase = true) || finishReason.contains("LENGTH", ignoreCase = true)) {
-                Log.w("ProofreadService", "Gemini response was truncated due to max_tokens limit")
-                Handler(Looper.getMainLooper()).post {
-                    KeyboardSwitcher.getInstance().showToast("AI output truncated (token limit reached)", false)
+        } else {
+            getProofreadPrompt(text)
+        }
+
+        val startMs = System.currentTimeMillis()
+        return try {
+            val result = geminiApiClient.generateContent(
+                apiKey = apiKey,
+                prompt = fullInput,
+                config = config,
+                showThinking = showThinking
+            )
+            result.fold(
+                onSuccess = { generateResult ->
+                    if (config.diagnosticsEnabled) {
+                        GeminiDiagnosticsStore.record(prefs, generateResult.stats)
+                    }
+                    val cleaned = if (overridePrompt != null) {
+                        generateResult.text
+                    } else {
+                        cleanProofreadOutput(text, generateResult.text)
+                    }
+                    if (cleaned.isBlank()) {
+                        Result.failure(ProofreadException("Empty response from API"))
+                    } else {
+                        Result.success(cleaned)
+                    }
+                },
+                onFailure = { error ->
+                    val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                    if (error is GeminiApiException) {
+                        if (config.diagnosticsEnabled) {
+                            GeminiDiagnosticsStore.record(
+                                prefs,
+                                geminiApiClient.buildStatsForFailure(config, elapsedMs, error.apiError)
+                            )
+                        }
+                        Log.e(
+                            "ProofreadService",
+                            "Gemini request failed [${error.apiError.type}] http=${error.apiError.httpStatus}: ${error.apiError.technicalDetail ?: error.apiError.userMessage}"
+                        )
+                        Result.failure(ProofreadException(error.apiError.userMessage))
+                    } else {
+                        val safeMsg = GeminiApiClient.sanitizeForLog(error.message, apiKey) ?: "Unknown error"
+                        Log.e("ProofreadService", "Gemini proofreading failed: $safeMsg")
+                        Result.failure(ProofreadException("Proofreading failed: $safeMsg"))
+                    }
                 }
-            }
-            val proofreadText = response.text?.trim()
-            
-            if (proofreadText.isNullOrBlank()) {
-                Result.failure(ProofreadException("Empty response from API"))
-            } else {
-                val cleaned = if (overridePrompt != null) proofreadText else cleanProofreadOutput(text, proofreadText)
-                Result.success(cleaned)
-            }
+            )
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
-            Log.e("ProofreadService", "Gemini proofreading failed", e)
-            Result.failure(ProofreadException("Proofreading failed: ${e.message}"))
+            val safeMsg = GeminiApiClient.sanitizeForLog(e.message, apiKey) ?: "Unknown error"
+            Log.e("ProofreadService", "Gemini proofreading failed: $safeMsg")
+            Result.failure(ProofreadException("Proofreading failed: $safeMsg"))
         }
     }
 
@@ -1049,6 +1085,8 @@ class ProofreadService(private val context: Context) {
     class TranslateException(message: String) : Exception(message)
 
     companion object {
+        private val geminiApiClient by lazy { GeminiApiClient() }
+
         @Volatile
         private var sharedSecurePrefs: SharedPreferences? = null
 
@@ -1100,6 +1138,7 @@ class ProofreadService(private val context: Context) {
         const val DEFAULT_VOICE_HF_MODEL = "whisper-1"
         
         val AVAILABLE_MODELS = listOf(
+            "gemini-helium",
             "gemini-2.5-flash",
             "gemini-2.5-pro",
             "gemini-flash-latest",

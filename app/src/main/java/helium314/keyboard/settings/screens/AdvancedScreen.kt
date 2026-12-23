@@ -114,6 +114,9 @@ private val translationSettingKeys = setOf(
 )
 private val aiIntegrationSettingKeys = setOf(
     SettingsWithoutKey.GEMINI_API_KEY, SettingsWithoutKey.GEMINI_MODEL, SettingsWithoutKey.AI_PROVIDER,
+    SettingsWithoutKey.GEMINI_THINKING_LEVEL, SettingsWithoutKey.GEMINI_TEMPERATURE,
+    SettingsWithoutKey.GEMINI_AUTO_RETRY, SettingsWithoutKey.GEMINI_DIAGNOSTICS,
+    SettingsWithoutKey.GEMINI_LAST_REQUEST_STATS,
     SettingsWithoutKey.GROQ_TOKEN, SettingsWithoutKey.GROQ_MODEL,
     SettingsWithoutKey.HUGGINGFACE_TOKEN, SettingsWithoutKey.HUGGINGFACE_MODEL, SettingsWithoutKey.HUGGINGFACE_ENDPOINT,
     SettingsWithoutKey.OPENAI_USE_MAX_COMPLETION_TOKENS, SettingsWithoutKey.OPENAI_OMIT_TEMPERATURE,
@@ -281,8 +284,9 @@ private fun createAdvancedSettings(context: Context) = listOfNotNull(
         val service = remember { helium314.keyboard.latin.utils.ProofreadService(ctx) }
         var items by remember { mutableStateOf(helium314.keyboard.latin.utils.ProofreadService.AVAILABLE_MODELS.map { it to it }) }
         var selectedModel by remember { mutableStateOf(service.getModelName()) }
-
         var isLoading by remember { mutableStateOf(true) }
+        var showListDialog by rememberSaveable { mutableStateOf(false) }
+        var showCustomDialog by rememberSaveable { mutableStateOf(false) }
 
         LaunchedEffect(Unit) {
             val models = service.fetchAvailableModels(helium314.keyboard.latin.utils.ProofreadService.AIProvider.GEMINI)
@@ -290,16 +294,284 @@ private fun createAdvancedSettings(context: Context) = listOfNotNull(
             isLoading = false
         }
 
-        ListPreference(
-            setting = setting,
-            items = items,
-            isLoading = isLoading,
-            default = selectedModel,
-            onChanged = { newModel ->
-                service.setModelName(newModel)
-                selectedModel = newModel
+        val customOptionValue = "__custom_gemini_model__"
+        val dialogItems = remember(items, selectedModel) {
+            withSavedModel(items, selectedModel) + (ctx.getString(R.string.gemini_model_custom_option) to customOptionValue)
+        }
+
+        Preference(
+            name = setting.title,
+            description = selectedModel,
+            onClick = { showListDialog = true }
+        )
+
+        if (showListDialog) {
+            ListPickerDialog(
+                onDismissRequest = { showListDialog = false },
+                items = dialogItems,
+                onItemSelected = { chosen ->
+                    showListDialog = false
+                    if (chosen.second == customOptionValue) {
+                        showCustomDialog = true
+                    } else {
+                        service.setModelName(chosen.second)
+                        selectedModel = chosen.second
+                        helium314.keyboard.latin.ai.GeminiSettingsStore.notifyModelChanged()
+                    }
+                },
+                selectedItem = dialogItems.firstOrNull { it.second == selectedModel },
+                title = {
+                    androidx.compose.foundation.layout.Column {
+                        Text(setting.title)
+                        if (isLoading) {
+                            androidx.compose.material3.LinearProgressIndicator(
+                                Modifier.fillMaxWidth().padding(top = 8.dp)
+                            )
+                        }
+                    }
+                },
+                getItemName = { it.first },
+                allowSearch = true
+            )
+        }
+
+        if (showCustomDialog) {
+            TextInputDialog(
+                onDismissRequest = { showCustomDialog = false },
+                onConfirmed = { input ->
+                    val trimmed = input.trim().removePrefix("models/")
+                    if (trimmed.isNotEmpty()) {
+                        service.setModelName(trimmed)
+                        selectedModel = trimmed
+                        items = withSavedModel(items, trimmed)
+                        helium314.keyboard.latin.ai.GeminiSettingsStore.notifyModelChanged()
+                    }
+                    showCustomDialog = false
+                },
+                title = { Text(setting.title) },
+                textInputLabel = { Text(stringResource(R.string.gemini_model_custom_hint)) },
+                initialText = selectedModel,
+                checkTextValid = { it.trim().isNotEmpty() }
+            )
+        }
+    },
+    Setting(context, SettingsWithoutKey.GEMINI_THINKING_LEVEL, R.string.gemini_thinking_level_title, R.string.gemini_thinking_level_summary) { setting ->
+        val ctx = LocalContext.current
+        val prefs = ctx.prefs()
+        val service = remember { helium314.keyboard.latin.utils.ProofreadService(ctx) }
+        val modelRev by helium314.keyboard.latin.ai.GeminiSettingsStore.modelRevision.collectAsState()
+        val currentModel = remember(modelRev) { service.getModelName() }
+        val capabilities = remember(currentModel) { helium314.keyboard.latin.ai.GeminiModelCapabilities.forModel(currentModel) }
+
+        var selectedLevel by remember(currentModel) {
+            mutableStateOf(helium314.keyboard.latin.ai.GeminiSettingsStore.getGlobalThinkingLevel(prefs, currentModel))
+        }
+        var showDialog by rememberSaveable { mutableStateOf(false) }
+
+        fun levelLabel(level: helium314.keyboard.latin.ai.GeminiThinkingLevel): String = when (level) {
+            helium314.keyboard.latin.ai.GeminiThinkingLevel.DEFAULT -> ctx.getString(R.string.gemini_thinking_level_default)
+            helium314.keyboard.latin.ai.GeminiThinkingLevel.MINIMAL -> ctx.getString(R.string.gemini_thinking_level_minimal)
+            helium314.keyboard.latin.ai.GeminiThinkingLevel.LOW -> ctx.getString(R.string.gemini_thinking_level_low)
+            helium314.keyboard.latin.ai.GeminiThinkingLevel.MEDIUM -> ctx.getString(R.string.gemini_thinking_level_medium)
+            helium314.keyboard.latin.ai.GeminiThinkingLevel.HIGH -> ctx.getString(R.string.gemini_thinking_level_high)
+        }
+
+        val isSupported = capabilities.thinkingMode == helium314.keyboard.latin.ai.ThinkingSupportMode.THINKING_LEVEL
+        val effectiveDisplayLevel = if (capabilities.supportsThinkingLevel(selectedLevel)) {
+            selectedLevel
+        } else {
+            helium314.keyboard.latin.ai.GeminiThinkingLevel.DEFAULT
+        }
+        val description = when (capabilities.thinkingMode) {
+            helium314.keyboard.latin.ai.ThinkingSupportMode.THINKING_LEVEL -> levelLabel(effectiveDisplayLevel)
+            helium314.keyboard.latin.ai.ThinkingSupportMode.THINKING_BUDGET_ONLY ->
+                ctx.getString(R.string.gemini_thinking_budget_only_summary, currentModel)
+            helium314.keyboard.latin.ai.ThinkingSupportMode.NONE ->
+                ctx.getString(R.string.gemini_thinking_unsupported_summary, currentModel)
+        }
+
+        Preference(
+            name = setting.title,
+            description = description,
+            enabled = isSupported,
+            onClick = { showDialog = true }
+        )
+
+        if (showDialog && isSupported) {
+            val items = capabilities.supportedThinkingLevels.map { levelLabel(it) to it }
+            ListPickerDialog(
+                onDismissRequest = { showDialog = false },
+                items = items,
+                onItemSelected = { chosen ->
+                    showDialog = false
+                    selectedLevel = chosen.second
+                    helium314.keyboard.latin.ai.GeminiSettingsStore.setGlobalThinkingLevel(prefs, chosen.second)
+                },
+                selectedItem = items.firstOrNull { it.second == effectiveDisplayLevel } ?: items.firstOrNull(),
+                title = { Text(setting.title) },
+                getItemName = { it.first },
+                allowSearch = false
+            )
+        }
+    },
+    Setting(context, SettingsWithoutKey.GEMINI_TEMPERATURE, R.string.gemini_temperature_title, R.string.gemini_temperature_summary) { setting ->
+        val ctx = LocalContext.current
+        val prefs = ctx.prefs()
+        val service = remember { helium314.keyboard.latin.utils.ProofreadService(ctx) }
+        val modelRev by helium314.keyboard.latin.ai.GeminiSettingsStore.modelRevision.collectAsState()
+        val currentModel = remember(modelRev) { service.getModelName() }
+        val capabilities = remember(currentModel) { helium314.keyboard.latin.ai.GeminiModelCapabilities.forModel(currentModel) }
+
+        var selectedTemp by remember { mutableStateOf(helium314.keyboard.latin.ai.GeminiSettingsStore.getGlobalTemperaturePref(prefs)) }
+        var showListDialog by rememberSaveable { mutableStateOf(false) }
+        var showCustomDialog by rememberSaveable { mutableStateOf(false) }
+
+        val customOptionValue = "__custom_gemini_temp__"
+        val presets = buildList {
+            add(ctx.getString(R.string.gemini_temperature_api_default) to helium314.keyboard.latin.ai.GeminiSettingsStore.TEMP_API_DEFAULT)
+            helium314.keyboard.latin.ai.GeminiSettingsStore.TEMPERATURE_PRESETS.forEach { preset ->
+                add(preset to preset)
+            }
+            add(ctx.getString(R.string.gemini_temperature_custom_option) to customOptionValue)
+        }
+
+        val description = if (!capabilities.supportsTemperature) {
+            ctx.getString(R.string.gemini_temperature_unsupported_summary, currentModel)
+        } else if (selectedTemp == helium314.keyboard.latin.ai.GeminiSettingsStore.TEMP_API_DEFAULT) {
+            ctx.getString(R.string.gemini_temperature_api_default)
+        } else {
+            selectedTemp
+        }
+
+        Preference(
+            name = setting.title,
+            description = description,
+            enabled = capabilities.supportsTemperature,
+            onClick = { showListDialog = true }
+        )
+
+        if (showListDialog && capabilities.supportsTemperature) {
+            ListPickerDialog(
+                onDismissRequest = { showListDialog = false },
+                items = presets,
+                onItemSelected = { chosen ->
+                    showListDialog = false
+                    if (chosen.second == customOptionValue) {
+                        showCustomDialog = true
+                    } else {
+                        helium314.keyboard.latin.ai.GeminiSettingsStore.setGlobalTemperaturePref(prefs, chosen.second)
+                        selectedTemp = helium314.keyboard.latin.ai.GeminiSettingsStore.getGlobalTemperaturePref(prefs)
+                    }
+                },
+                selectedItem = presets.firstOrNull { it.second == selectedTemp } ?: presets.last(),
+                title = { Text(setting.title) },
+                getItemName = { it.first },
+                allowSearch = false
+            )
+        }
+
+        if (showCustomDialog) {
+            TextInputDialog(
+                onDismissRequest = { showCustomDialog = false },
+                onConfirmed = { input ->
+                    val parsed = helium314.keyboard.latin.ai.GeminiSettingsStore.parseTemperature(input)
+                    if (parsed != null) {
+                        val formatted = helium314.keyboard.latin.ai.GeminiSettingsStore.formatTemperature(parsed)
+                        helium314.keyboard.latin.ai.GeminiSettingsStore.setGlobalTemperaturePref(prefs, formatted)
+                        selectedTemp = formatted
+                    }
+                    showCustomDialog = false
+                },
+                title = { Text(setting.title) },
+                textInputLabel = { Text(stringResource(R.string.gemini_temperature_custom_hint)) },
+                initialText = if (selectedTemp == helium314.keyboard.latin.ai.GeminiSettingsStore.TEMP_API_DEFAULT) "" else selectedTemp,
+                keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
+                checkTextValid = { helium314.keyboard.latin.ai.GeminiSettingsStore.parseTemperature(it) != null }
+            )
+        }
+    },
+    Setting(context, SettingsWithoutKey.GEMINI_AUTO_RETRY, R.string.gemini_auto_retry_title, R.string.gemini_auto_retry_summary) { setting ->
+        SwitchPreference(
+            name = setting.title,
+            key = Settings.PREF_GEMINI_AUTO_RETRY,
+            default = Defaults.PREF_GEMINI_AUTO_RETRY,
+            description = setting.description
+        )
+    },
+    Setting(context, SettingsWithoutKey.GEMINI_DIAGNOSTICS, R.string.gemini_diagnostics_title, R.string.gemini_diagnostics_summary) { setting ->
+        SwitchPreference(
+            name = setting.title,
+            key = Settings.PREF_GEMINI_DIAGNOSTICS_ENABLED,
+            default = Defaults.PREF_GEMINI_DIAGNOSTICS_ENABLED,
+            description = setting.description
+        )
+    },
+    Setting(context, SettingsWithoutKey.GEMINI_LAST_REQUEST_STATS, R.string.gemini_last_stats_title) { setting ->
+        val ctx = LocalContext.current
+        val prefs = ctx.prefs()
+        var stats by remember { mutableStateOf(helium314.keyboard.latin.ai.GeminiDiagnosticsStore.getLastStats(prefs)) }
+        var showDialog by rememberSaveable { mutableStateOf(false) }
+
+        val na = ctx.getString(R.string.gemini_last_stats_na)
+        val summary = stats?.let { s ->
+            ctx.getString(
+                R.string.gemini_last_stats_summary_format,
+                s.model,
+                s.durationMs,
+                s.httpStatus?.toString() ?: na
+            )
+        } ?: ctx.getString(R.string.gemini_last_stats_summary_empty)
+
+        Preference(
+            name = setting.title,
+            description = summary,
+            onClick = {
+                stats = helium314.keyboard.latin.ai.GeminiDiagnosticsStore.getLastStats(prefs)
+                showDialog = true
             }
         )
+
+        if (showDialog) {
+            val current = stats
+            ConfirmationDialog(
+                onDismissRequest = { showDialog = false },
+                onConfirmed = { showDialog = false },
+                title = { Text(stringResource(R.string.gemini_last_stats_dialog_title)) },
+                neutralButtonText = if (current != null) stringResource(R.string.gemini_last_stats_clear) else null,
+                onNeutral = {
+                    helium314.keyboard.latin.ai.GeminiDiagnosticsStore.clear(prefs)
+                    stats = null
+                },
+                content = {
+                    if (current == null) {
+                        Text(stringResource(R.string.gemini_last_stats_summary_empty))
+                    } else {
+                        androidx.compose.foundation.layout.Column {
+                            val rows = listOfNotNull(
+                                ctx.getString(R.string.gemini_last_stats_model) to current.model,
+                                ctx.getString(R.string.gemini_last_stats_thinking) to (
+                                    current.sentThinkingLevel ?: ctx.getString(R.string.gemini_last_stats_thinking_omitted)
+                                ),
+                                ctx.getString(R.string.gemini_last_stats_duration) to ctx.getString(R.string.gemini_duration_ms_format, current.durationMs),
+                                ctx.getString(R.string.gemini_last_stats_http) to (current.httpStatus?.toString() ?: na),
+                                ctx.getString(R.string.gemini_last_stats_prompt_tokens) to (current.promptTokens?.toString() ?: na),
+                                ctx.getString(R.string.gemini_last_stats_output_tokens) to (current.outputTokens?.toString() ?: na),
+                                ctx.getString(R.string.gemini_last_stats_thoughts_tokens) to (current.thoughtsTokens?.toString() ?: na),
+                                ctx.getString(R.string.gemini_last_stats_finish_reason) to (current.finishReason ?: na),
+                                current.errorCategory?.let { ctx.getString(R.string.gemini_last_stats_error) to it }
+                            )
+                            rows.forEach { (label, value) ->
+                                Text(
+                                    text = "$label: $value",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.padding(vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            )
+        }
     },
     Setting(context, SettingsWithoutKey.AI_PROVIDER, R.string.ai_provider_title, R.string.ai_provider_summary) { setting ->
         val ctx = LocalContext.current
@@ -469,7 +741,7 @@ private fun createAdvancedSettings(context: Context) = listOfNotNull(
 
         val tokenEntries = context.resources.getStringArray(R.array.cloud_ai_max_tokens_entries)
         val tokenValues = context.resources.getStringArray(R.array.cloud_ai_max_tokens_values).map { it.toInt() }
-        val tokenItems = tokenEntries.zip(tokenValues)
+        val tokenItems = listOf(context.getString(R.string.gemini_tokens_short_option) to 512) + tokenEntries.zip(tokenValues)
 
         val currentItem = tokenItems.firstOrNull { it.second == maxTokens }
         val description = currentItem?.first ?: context.getString(R.string.cloud_ai_max_tokens_custom_desc, maxTokens)

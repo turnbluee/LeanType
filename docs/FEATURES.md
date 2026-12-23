@@ -1380,9 +1380,9 @@ graph LR
 - Configuration, Enable Text Expander, Expand immediately, Backspace undoes expansion, Show in suggestions, Autocomplete shortcuts, Suggestion only (no auto-expand), Management & Tools, Bulk editor, Online Guide & Syntax Reference
 
 </details>
-<details><summary><b>Settings → AI Integration</b> (16)</summary>
+<details><summary><b>Settings → AI Integration</b> (21)</summary>
 
-- AI Provider, Custom AI Keys, API Token, Model, Translation Model, Voice Model, Cloud AI Max Tokens, Gemini API Key, Gemini Model, API Endpoint, Use max_completion_tokens, Omit temperature, Allow insecure connections
+- AI Provider, Custom AI Keys, API Token, Model, Translation Model, Voice Model, Cloud AI Max Tokens, Gemini API Key, Gemini Model, Thinking Level, Temperature, Auto-retry transient errors, Performance diagnostics, Last Gemini request stats, API Endpoint, Use max_completion_tokens, Omit temperature, Allow insecure connections
 - Offline AI Plugin, Offline Model, Keep model loaded
 
 </details>
@@ -1444,9 +1444,10 @@ graph LR
 - Enable debug settings, Debug Mode, Show suggestion infos, Force non-distinct multitouch, Show slide indicator
 
 </details>
-<details><summary><b>Settings → Advanced → Custom AI Keys</b> (1)</summary>
+<details><summary><b>Settings → Advanced → Custom AI Keys</b> (5)</summary>
 
 - Show tags on keyboard
+- Model, Thinking Level, Max Output Tokens, Temperature
 
 </details>
 <details><summary><b>Settings → Updates</b> (4)</summary>

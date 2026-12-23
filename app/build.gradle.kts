@@ -107,6 +107,17 @@ android {
             signingConfig = signingConfigs.getByName("debug")
             applicationIdSuffix = ".debug"
         }
+        create("custom") { // parallel side-by-side install: com.leanbitlab.leantype.custom
+            isDebuggable = false
+            isMinifyEnabled = false
+            isJniDebuggable = false
+            applicationIdSuffix = ".custom"
+            signingConfig = if (keystorePropertiesFile.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
+        }
     }
 
     applicationVariants.all {

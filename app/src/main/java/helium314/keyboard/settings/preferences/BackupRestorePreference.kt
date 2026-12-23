@@ -518,7 +518,10 @@ private fun settingsToJsonStream(settings: Map<*, Any?>, out: OutputStream) {
  * The checksum of a gesture typing library lets the keyboard load native code from its files. The library
  * itself is not in backups, so its checksum must not come from one either.
  */
-private val neverRestoredKeys = setOf(Settings.PREF_LIBRARY_CHECKSUM)
+private val neverRestoredKeys = setOf(
+    Settings.PREF_LIBRARY_CHECKSUM,
+    "gemini_last_request_stats_json"
+)
 
 /** Whether the preference [key] is written to backups and replaced by a restore of [categories] */
 private fun isInBackup(key: String, categories: Set<BackupCategory>) =

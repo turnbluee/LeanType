@@ -2495,4 +2495,58 @@ New dictionary:
         <item>background_image|picture photo wallpaper</item>
         <item>navbar_color|buttons</item>
     </string-array>
+
+    <!-- Gemini Thinking Level, Generation, Retry, Diagnostics & Custom AI Key Advanced Settings -->
+    <string name="gemini_model_custom_option">Custom model ID…</string>
+    <string name="gemini_model_custom_hint">Model ID (e.g. gemini-helium)</string>
+    <string name="gemini_thinking_level_title">Thinking Level</string>
+    <string name="gemini_thinking_level_summary">Control internal reasoning depth for supported Gemini models</string>
+    <string name="gemini_thinking_level_default">Default (API default)</string>
+    <string name="gemini_thinking_level_minimal">Minimal</string>
+    <string name="gemini_thinking_level_low">Low</string>
+    <string name="gemini_thinking_level_medium">Medium</string>
+    <string name="gemini_thinking_level_high">High</string>
+    <string name="gemini_thinking_budget_only_summary">Unavailable for %1$s (uses legacy thinkingBudget; thinkingConfig omitted)</string>
+    <string name="gemini_thinking_unsupported_summary">Not supported by %1$s (thinkingConfig omitted safely)</string>
+    <string name="gemini_temperature_title">Temperature</string>
+    <string name="gemini_temperature_summary">Control output randomness (0.0 = deterministic, 2.0 = creative)</string>
+    <string name="gemini_temperature_api_default">API default (omit parameter)</string>
+    <string name="gemini_temperature_custom_option">Custom…</string>
+    <string name="gemini_temperature_custom_hint">Value from 0.0 to 2.0</string>
+    <string name="gemini_temperature_unsupported_summary">Automatically omitted for %1$s (not used by API)</string>
+    <string name="gemini_tokens_short_option">Short (512 tokens)</string>
+    <string name="gemini_tokens_format">%1$d tokens</string>
+    <string name="gemini_auto_retry_title">Auto-retry transient errors</string>
+    <string name="gemini_auto_retry_summary">Retry once on temporary 5xx, 429, or timeout errors respecting Retry-After/retryDelay (never retries quota exhaustion or switches models)</string>
+    <string name="gemini_diagnostics_title">Performance diagnostics</string>
+    <string name="gemini_diagnostics_summary">Record timing, HTTP status, and token counts for the last Gemini request (never stores text or API keys)</string>
+    <string name="gemini_last_stats_title">Last Gemini request stats</string>
+    <string name="gemini_last_stats_summary_empty">No requests recorded yet</string>
+    <string name="gemini_last_stats_summary_format">%1$s • %2$d ms • HTTP %3$s</string>
+    <string name="gemini_last_stats_dialog_title">Last Gemini Request</string>
+    <string name="gemini_last_stats_model">Model</string>
+    <string name="gemini_last_stats_thinking">Sent Thinking Level</string>
+    <string name="gemini_last_stats_thinking_omitted">Omitted (API default)</string>
+    <string name="gemini_last_stats_duration">Total time</string>
+    <string name="gemini_last_stats_http">HTTP status</string>
+    <string name="gemini_last_stats_prompt_tokens">Input tokens</string>
+    <string name="gemini_last_stats_output_tokens">Output tokens</string>
+    <string name="gemini_last_stats_thoughts_tokens">Thinking tokens</string>
+    <string name="gemini_last_stats_finish_reason">Finish reason</string>
+    <string name="gemini_last_stats_error">Error category</string>
+    <string name="gemini_last_stats_na">N/A</string>
+    <string name="gemini_last_stats_clear">Clear</string>
+    <string name="gemini_duration_ms_format">%1$d ms</string>
+
+    <string name="custom_ai_advanced_section_title">Advanced AI settings</string>
+    <string name="custom_ai_advanced_section_summary_default">Inheriting global Gemini settings</string>
+    <string name="custom_ai_advanced_section_summary_custom">Custom overrides active</string>
+    <string name="custom_ai_inherit_global">Inherit global settings</string>
+    <string name="custom_ai_inherit_global_with_value">Inherit (%1$s)</string>
+    <string name="custom_ai_advanced_model">Model</string>
+    <string name="custom_ai_advanced_thinking_level">Thinking Level</string>
+    <string name="custom_ai_advanced_max_tokens">Max Output Tokens</string>
+    <string name="custom_ai_advanced_temperature">Temperature</string>
+    <string name="custom_ai_advanced_reset">Reset to inherit all</string>
+    <string name="custom_ai_advanced_gemini_only_note">Applies when Google Gemini is active. Settings are preserved when another provider is selected.</string>
 </resources>
