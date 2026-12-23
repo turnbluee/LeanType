@@ -4124,10 +4124,16 @@ class InputLogic(
         mSuggestedWords = SuggestedWords.getEmptyInstance()
         mSuggestionStripViewAccessor.setNeutralSuggestionStrip()
         mSpaceState = SpaceState.NONE
+        val isWeb = InputTypeUtils.isWebEditor(getCurrentInputEditorInfo())
         if (shouldAppend) {
             moveCursorToEndForAppend(hasSelection)
             val textBefore = mConnection.getTextBeforeCursor(2, 0) ?: ""
-            mLatinIME.onTextInput(CustomAIKeyText.separatorBefore(textBefore) + resultText.trim())
+            val payload = CustomAIKeyText.separatorBefore(textBefore) + resultText.trim()
+            if (isWeb) {
+                commitTextForWebAiResult(payload)
+            } else {
+                mLatinIME.onTextInput(payload)
+            }
         } else if (!hasSelection) {
             // selects all itself; the app's selection update is the expected one, so nothing else updates the state
             mConnection.replaceEntireText(resultText)
@@ -4136,8 +4142,49 @@ class InputLogic(
                 getCurrentAutoCapsState(settingsValues), getCurrentRecapitalizeState()
             )
         } else {
-            mLatinIME.onTextInput(resultText)
+            if (isWeb && resultText.contains('\n')) {
+                commitTextForWebAiResult(resultText)
+            } else {
+                mLatinIME.onTextInput(resultText)
+            }
         }
+    }
+
+    /**
+     * Commits AI output into a web editor (e.g. Firefox/GeckoView + ProseMirror) without embedding raw
+     * `\n` characters inside `commitText(...)`: raw `\n` inside a single `commitText` call violates
+     * ProseMirror `<p>` DOM structure and causes the editor to silently revert the entire insertion ~100ms
+     * later. Uses Shift+Enter for line breaks (never submits chat editors) and avoids sending an
+     * immediate `finishComposingText()` via `restartSuggestionsOnWordTouchedByCursor`.
+     */
+    private fun commitTextForWebAiResult(text: String) {
+        val normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        val lines = normalized.split('\n')
+        if (lines.firstOrNull().isNullOrEmpty() && mConnection.hasSelection()) {
+            mConnection.beginBatchEdit()
+            try {
+                mConnection.commitText("", 1)
+            } finally {
+                mConnection.endBatchEdit()
+            }
+        }
+        for ((index, line) in lines.withIndex()) {
+            if (index > 0) {
+                sendDownUpKeyEventWithMetaState(KeyEvent.KEYCODE_ENTER, KeyEvent.META_SHIFT_ON)
+            }
+            if (line.isNotEmpty()) {
+                mConnection.beginBatchEdit()
+                try {
+                    mConnection.commitText(line, 1)
+                } finally {
+                    mConnection.endBatchEdit()
+                }
+            }
+        }
+        val settingsValues = Settings.getValues()
+        KeyboardSwitcher.getInstance().requestUpdatingShiftState(
+            getCurrentAutoCapsState(settingsValues), getCurrentRecapitalizeState()
+        )
     }
 
     /** Before appending a result: after the selection the request was made for, or at the end of the text */

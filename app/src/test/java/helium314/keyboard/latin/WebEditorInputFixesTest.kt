@@ -59,6 +59,8 @@ class WebEditorInputFixesTest {
         var commitTextsSent = mutableListOf<String>()
         var finishComposingCount: Int = 0
         var delKeyDownCount: Int = 0
+        var shiftEnterDownCount: Int = 0
+        var bareEnterDownCount: Int = 0
 
         override fun commitText(cs: CharSequence, newCursorPosition: Int): Boolean {
             commitTextsSent.add(cs.toString())
@@ -83,8 +85,26 @@ class WebEditorInputFixesTest {
         }
 
         override fun sendKeyEvent(event: KeyEvent): Boolean {
-            if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DEL) {
-                delKeyDownCount++
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (event.keyCode == KeyEvent.KEYCODE_DEL) {
+                    delKeyDownCount++
+                } else if (event.keyCode == KeyEvent.KEYCODE_ENTER) {
+                    if ((event.metaState and KeyEvent.META_SHIFT_ON) != 0) {
+                        shiftEnterDownCount++
+                    } else {
+                        bareEnterDownCount++
+                    }
+                    // Simulate line break insertion in editor buffer
+                    if (!ignoreMutationsReturnTrue) {
+                        val s = minOf(selectionStart, selectionEnd).coerceIn(0, text.length)
+                        val e = maxOf(selectionStart, selectionEnd).coerceIn(s, text.length)
+                        text = text.substring(0, s) + "\n" + text.substring(e)
+                        selectionStart = s + 1
+                        selectionEnd = selectionStart
+                    }
+                    callTrace.add("sendKeyEvent(ENTER,shift=${(event.metaState and KeyEvent.META_SHIFT_ON) != 0})->true")
+                    return true
+                }
             }
             return super.sendKeyEvent(event)
         }
@@ -404,5 +424,67 @@ class WebEditorInputFixesTest {
         assertEquals("Hello how are yo", fakeIc.text)
         assertEquals(16, latinIME.mInputLogic.connection.expectedSelectionStart)
         assertEquals(16, latinIME.mInputLogic.connection.expectedSelectionEnd)
+    }
+
+    // -------------------------------------------------------------------------
+    // BUG-04: Web-editor Custom AI Append avoids raw \n in commitText (38dc8b)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun bug04a_webEditorAppendAiResultSplitsNewlinesWithShiftEnterAndNoFinishComposing() {
+        // Reproduces 20261223_172716_BUG-01_38dc8b: Firefox/ProseMirror silently reverted
+        // a 241-char IC_COMMIT_TEXT starting with "\n\n" 99ms after commit.
+        fakeIc.setState("\nон мне названный брат", selS = 22, selE = 22)
+        startEditorSession(firefoxEditorInfo())
+        fakeIc.commitTextsSent.clear()
+        fakeIc.finishComposingCount = 0
+        fakeIc.shiftEnterDownCount = 0
+        fakeIc.bareEnterDownCount = 0
+
+        latinIME.mInputLogic.insertCustomAiResult(
+            "Правильно: «названый брат».\nПишется с одной «н».",
+            shouldAppend = true,
+            hasSelection = false
+        )
+
+        // Resulting buffer has paragraph break + both lines
+        assertEquals(
+            "\nон мне названный брат\n\nПравильно: «названый брат».\nПишется с одной «н».",
+            fakeIc.text
+        )
+        // Never send raw '\n' inside commitText in web editors
+        assertTrue(fakeIc.commitTextsSent.isNotEmpty())
+        assertTrue(fakeIc.commitTextsSent.none { it.contains('\n') }, "Web editor commitText must not contain raw newlines: ${fakeIc.commitTextsSent}")
+        assertEquals(listOf("Правильно: «названый брат».", "Пишется с одной «н»."), fakeIc.commitTextsSent)
+        // Line breaks must use Shift+Enter (2 for "\n\n" separator + 1 between lines = 3), never bare Enter (which submits chat)
+        assertEquals(3, fakeIc.shiftEnterDownCount)
+        assertEquals(0, fakeIc.bareEnterDownCount)
+        // No spurious finishComposingText() 1ms after commit when nothing was composing
+        assertEquals(0, fakeIc.finishComposingCount)
+    }
+
+    @Test
+    fun bug04b_nativeEditorAppendAiResultKeepsSingleCommitTextBehavior() {
+        fakeIc.setState("он мне названный брат", selS = 21, selE = 21)
+        val nativeEi = EditorInfo().apply {
+            packageName = "org.telegram.messenger"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            imeOptions = EditorInfo.IME_ACTION_NONE
+            initialSelStart = 21
+            initialSelEnd = 21
+        }
+        startEditorSession(nativeEi)
+        fakeIc.commitTextsSent.clear()
+        fakeIc.shiftEnterDownCount = 0
+
+        latinIME.mInputLogic.insertCustomAiResult(
+            "Правильно: «названый брат».",
+            shouldAppend = true,
+            hasSelection = false
+        )
+
+        assertEquals("он мне названный брат\n\nПравильно: «названый брат».", fakeIc.text)
+        assertEquals(0, fakeIc.shiftEnterDownCount)
+        assertEquals(listOf("\n\nПравильно: «названый брат»."), fakeIc.commitTextsSent)
     }
 }
