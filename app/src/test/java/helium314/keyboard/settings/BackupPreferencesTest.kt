@@ -5,6 +5,12 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import androidx.test.core.app.ApplicationProvider
+import helium314.keyboard.latin.ai.CustomThinkingLevelSetting
+import helium314.keyboard.latin.ai.GeminiCustomKeyOverrides
+import helium314.keyboard.latin.ai.GeminiDiagnosticsStore
+import helium314.keyboard.latin.ai.GeminiRequestStats
+import helium314.keyboard.latin.ai.GeminiSettingsStore
+import helium314.keyboard.latin.ai.GeminiThinkingLevel
 import helium314.keyboard.latin.settings.Settings
 import helium314.keyboard.latin.utils.TextExpanderUtils
 import helium314.keyboard.latin.utils.DeviceProtectedUtils
@@ -14,7 +20,10 @@ import helium314.keyboard.settings.preferences.BackupCategory
 import helium314.keyboard.settings.preferences.backupFilePatterns
 import helium314.keyboard.settings.preferences.getCategoryForFilePath
 import helium314.keyboard.settings.preferences.getCategoryForPrefKey
+import helium314.keyboard.settings.preferences.isInBackup
 import helium314.keyboard.settings.preferences.restoreMainPreferences
+import helium314.keyboard.settings.preferences.settingsToJsonStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlinx.serialization.json.Json
 import org.junit.Before
@@ -186,6 +195,100 @@ class BackupPreferencesTest {
         assertEquals(BackupCategory.TEXT_EXPANDER, getCategoryForFilePath("text_expander_images/img_1700000000_abcd1234.png"))
         assertTrue(backupFilePatterns.any { it.matches(samplePath) })
         assertFalse(backupFilePatterns.any { it.matches(tempPath) })
+    }
+
+    @Test
+    fun geminiGlobalAndPerKeyOverridesRoundTripInBackup_andDiagnosticsExcluded() {
+        GeminiSettingsStore.setGlobalThinkingLevel(prefs, GeminiThinkingLevel.MINIMAL)
+        GeminiSettingsStore.setGlobalTemperaturePref(prefs, "0.2")
+        GeminiSettingsStore.setGlobalTopKPref(prefs, "40")
+        GeminiSettingsStore.setGlobalTopPPref(prefs, "0.9")
+        GeminiSettingsStore.setGlobalTimeoutSeconds(prefs, 20)
+        GeminiSettingsStore.setAutoRetryEnabled(prefs, true)
+        GeminiSettingsStore.setDiagnosticsEnabled(prefs, true)
+        GeminiSettingsStore.saveCustomKeyOverrides(
+            prefs, 1,
+            GeminiCustomKeyOverrides(
+                model = null,
+                thinkingLevel = CustomThinkingLevelSetting.MINIMAL,
+                maxOutputTokens = 512,
+                temperaturePref = "0.1",
+                topKPref = GeminiSettingsStore.PARAM_API_DEFAULT,
+                topPPref = GeminiSettingsStore.PARAM_API_DEFAULT,
+                timeoutSeconds = 10
+            )
+        )
+        GeminiSettingsStore.saveCustomKeyOverrides(
+            prefs, 10,
+            GeminiCustomKeyOverrides(
+                model = "gemini-3.6-flash",
+                thinkingLevel = CustomThinkingLevelSetting.LOW,
+                maxOutputTokens = 1024,
+                temperaturePref = GeminiSettingsStore.PARAM_API_DEFAULT,
+                timeoutSeconds = 30
+            )
+        )
+        GeminiDiagnosticsStore.record(
+            prefs,
+            GeminiRequestStats(
+                timestampMs = 123456L,
+                customKeyIndex = 1,
+                model = "gemini-helium",
+                requestedThinkingLevel = "MINIMAL",
+                sentThinkingLevel = "MINIMAL",
+                durationMs = 950L,
+                httpStatus = 200,
+                promptTokens = 50,
+                outputTokens = 5,
+                thoughtsTokens = 0,
+                totalTokens = 55,
+                finishReason = "STOP",
+                attempts = 1,
+                errorCategory = null,
+                isSuccess = true
+            )
+        )
+
+        // Export via real backup filter & serializer
+        val exported = prefs.all.filter { isInBackup(it.key, setOf(BackupCategory.GENERAL_SETTINGS)) }
+        assertFalse(
+            "Diagnostics history must never be written to backups",
+            exported.containsKey(GeminiDiagnosticsStore.PREF_HISTORY_JSON)
+        )
+        assertFalse(exported.containsKey(GeminiDiagnosticsStore.PREF_LEGACY_LAST_STATS_JSON))
+
+        val out = ByteArrayOutputStream()
+        settingsToJsonStream(exported, out)
+        val exportedLines = out.toString(Charsets.UTF_8.name()).split("\n")
+
+        // Wipe prefs and restore
+        assertTrue(prefs.edit().clear().commit())
+        GeminiDiagnosticsStore.clear(prefs)
+        restoreMainPreferences(context, exportedLines, null, setOf(BackupCategory.GENERAL_SETTINGS))
+
+        // Verify all global + key 1 + key 10 settings round-tripped cleanly
+        assertEquals(GeminiThinkingLevel.MINIMAL, GeminiSettingsStore.getGlobalThinkingLevel(prefs, "gemini-helium"))
+        assertEquals("0.2", GeminiSettingsStore.getGlobalTemperaturePref(prefs))
+        assertEquals("40", GeminiSettingsStore.getGlobalTopKPref(prefs))
+        assertEquals("0.9", GeminiSettingsStore.getGlobalTopPPref(prefs))
+        assertEquals(20, GeminiSettingsStore.getGlobalTimeoutSeconds(prefs))
+        assertTrue(GeminiSettingsStore.isAutoRetryEnabled(prefs))
+        assertTrue(GeminiSettingsStore.isDiagnosticsEnabled(prefs))
+
+        val k1 = GeminiSettingsStore.getCustomKeyOverrides(prefs, 1)
+        assertEquals(CustomThinkingLevelSetting.MINIMAL, k1.thinkingLevel)
+        assertEquals(512, k1.maxOutputTokens)
+        assertEquals("0.1", k1.temperaturePref)
+        assertEquals(10, k1.timeoutSeconds)
+
+        val k10 = GeminiSettingsStore.getCustomKeyOverrides(prefs, 10)
+        assertEquals("gemini-3.6-flash", k10.model)
+        assertEquals(CustomThinkingLevelSetting.LOW, k10.thinkingLevel)
+        assertEquals(1024, k10.maxOutputTokens)
+        assertEquals(30, k10.timeoutSeconds)
+
+        // Diagnostics history was NOT restored
+        assertTrue(GeminiDiagnosticsStore.getHistory(prefs).isEmpty())
     }
 
     private fun lines(strings: Map<String, String>) = listOf("string settings", Json.encodeToString(strings))

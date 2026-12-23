@@ -2575,4 +2575,37 @@ New dictionary:
     <string name="gemini_err_unknown">Gemini API error (%1$s).</string>
     <string name="gemini_api_key_valid_rate_limited">API key is valid, but currently rate-limited (HTTP 429).</string>
     <string name="gemini_model_test_success">Model %1$s responded OK in %2$d ms.</string>
+
+    <!-- Gemini P1/P2: Timeout, Top-K/Top-P, Connection Test, Expanded Diagnostics History -->
+    <string name="gemini_timeout_title">Request timeout</string>
+    <string name="gemini_timeout_summary">Maximum total wait time for a Gemini request (including retries)</string>
+    <string name="gemini_timeout_seconds_format">%1$d s</string>
+    <string name="gemini_advanced_generation_title">Advanced generation settings</string>
+    <string name="gemini_advanced_generation_summary">Top-K: %1$s • Top-P: %2$s</string>
+    <string name="gemini_top_k_title">Top-K</string>
+    <string name="gemini_top_k_custom_hint">Integer from 1 to 100</string>
+    <string name="gemini_top_p_title">Top-P</string>
+    <string name="gemini_top_p_custom_hint">Value from 0.0 to 1.0</string>
+    <string name="gemini_sampling_api_default">API default (omit)</string>
+    <string name="gemini_sampling_unsupported_summary">Omitted automatically for %1$s (deprecated by API)</string>
+    <string name="gemini_connection_test_title">Test API key &amp; model</string>
+    <string name="gemini_connection_test_summary">Verify API key (free) or test generation on the selected model</string>
+    <string name="gemini_test_key_button">Verify API key (free)</string>
+    <string name="gemini_test_model_button">Test selected model</string>
+    <string name="gemini_test_in_progress">Testing…</string>
+    <string name="gemini_thinking_fallback_format">%1$s → API default (unsupported by %2$s)</string>
+    <string name="gemini_diag_history_title">Diagnostics history (last 20)</string>
+    <string name="gemini_diag_history_summary">%1$d requests • %2$d ok • %3$d err</string>
+    <string name="gemini_diag_summary_header">Summary</string>
+    <string name="gemini_diag_success_error_counts">Success: %1$d | Errors: %2$d</string>
+    <string name="gemini_diag_latency_stats">Avg: %1$s | Median: %2$s | Min: %3$s | Max: %4$s</string>
+    <string name="gemini_diag_avg_thoughts">Avg thinking tokens: %1$s</string>
+    <string name="gemini_diag_filter_all">All</string>
+    <string name="gemini_diag_filter_proofread">Proofread</string>
+    <string name="gemini_diag_filter_key">Key %1$d</string>
+    <string name="gemini_diag_attempts">Attempts</string>
+    <string name="gemini_diag_total_tokens">Total tokens</string>
+    <string name="gemini_diag_requested_thinking">Requested Thinking</string>
+    <string name="custom_ai_advanced_timeout">Request timeout</string>
+    <string name="custom_ai_advanced_generation_toggle">Sampling (Top-K / Top-P)</string>
 </resources>

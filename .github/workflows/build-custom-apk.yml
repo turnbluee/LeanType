@@ -45,18 +45,27 @@ jobs:
           keyAlias=$KEY_ALIAS
           keyPassword=$KEY_PASSWORD
           EOF
-            echo "Configured custom release signing keystore."
+            echo "SIGNING_MODE=release (permanent custom keystore)"
           else
-            echo "No custom signing secrets provided; using debug signing for test APK."
+            echo "SIGNING_MODE=debug-ephemeral (test build only; configure KEYSTORE_* secrets for permanent upgradeable signing)"
           fi
 
-      - name: Verify offline flavor compiles without internet dependencies
-        run: ./gradlew compileOfflineRunTestsKotlin
+      - name: Verify offline flavor compiles and has no INTERNET permission
+        run: |
+          ./gradlew compileOfflineRunTestsKotlin processOfflineRunTestsMainManifest
+          MANIFEST="app/build/intermediates/merged_manifest/offlineRunTests/processOfflineRunTestsMainManifest/AndroidManifest.xml"
+          test -f "$MANIFEST"
+          if grep -q "android.permission.INTERNET" "$MANIFEST"; then
+            echo "ERROR: Offline merged manifest unexpectedly contains INTERNET permission!"
+            exit 1
+          fi
+          echo "Offline manifest verified: no INTERNET permission."
 
-      - name: Run unit tests (Gemini + core settings/backup/proofread)
+      - name: Run unit tests (Gemini + Diagnostics + core settings/backup/proofread)
         run: >
           ./gradlew testStandardRunTestsUnitTest
           --tests helium314.keyboard.latin.ai.GeminiConfigTest
+          --tests helium314.keyboard.latin.ai.GeminiDiagnosticsTest
           --tests helium314.keyboard.latin.ai.GeminiApiClientTest
           --tests helium314.keyboard.latin.utils.ProofreadPunctuationTest
           --tests helium314.keyboard.settings.SettingsContainerTest
@@ -66,14 +75,21 @@ jobs:
       - name: Build LeanType Custom APK (standardCustom)
         run: ./gradlew assembleStandardCustom
 
-      - name: List built APK
-        run: ls -lh app/build/outputs/apk/standard/custom/
+      - name: Verify Custom APK exists
+        run: |
+          APK_COUNT=$(find app/build/outputs/apk/standard/custom -maxdepth 1 -name '*.apk' | wc -l)
+          if [ "$APK_COUNT" -lt 1 ]; then
+            echo "ERROR: No APK produced in app/build/outputs/apk/standard/custom/"
+            exit 1
+          fi
+          ls -lh app/build/outputs/apk/standard/custom/*.apk
 
       - name: Upload LeanType Custom APK
         uses: actions/upload-artifact@v4
         with:
           name: LeanType-Custom-APK
           path: app/build/outputs/apk/standard/custom/*.apk
+          if-no-files-found: error
 
       - name: Archive test reports on failure
         uses: actions/upload-artifact@v4

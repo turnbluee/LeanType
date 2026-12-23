@@ -492,7 +492,7 @@ internal fun restoreMainPreferences(
 }
 
 @Suppress("UNCHECKED_CAST") // it is checked... but whatever (except string set, because can't check for that))
-private fun settingsToJsonStream(settings: Map<*, Any?>, out: OutputStream) {
+internal fun settingsToJsonStream(settings: Map<*, Any?>, out: OutputStream) {
     val booleans = settings.filter { it.key is String && it.value is Boolean } as Map<String, Boolean>
     val ints = settings.filter { it.key is String && it.value is Int } as Map<String, Int>
     val longs = settings.filter { it.key is String && it.value is Long } as Map<String, Long>
@@ -520,11 +520,12 @@ private fun settingsToJsonStream(settings: Map<*, Any?>, out: OutputStream) {
  */
 private val neverRestoredKeys = setOf(
     Settings.PREF_LIBRARY_CHECKSUM,
-    "gemini_last_request_stats_json"
+    helium314.keyboard.latin.ai.GeminiDiagnosticsStore.PREF_LEGACY_LAST_STATS_JSON,
+    helium314.keyboard.latin.ai.GeminiDiagnosticsStore.PREF_HISTORY_JSON
 )
 
 /** Whether the preference [key] is written to backups and replaced by a restore of [categories] */
-private fun isInBackup(key: String, categories: Set<BackupCategory>) =
+internal fun isInBackup(key: String, categories: Set<BackupCategory>) =
     key !in neverRestoredKeys && getCategoryForPrefKey(key) in categories
 
 private fun readJsonLinesToSettings(list: List<String>, prefs: SharedPreferences, selectedCategories: Set<BackupCategory>): Boolean {

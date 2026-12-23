@@ -1830,4 +1830,37 @@
     <string name="gemini_err_unknown">Ошибка Gemini API (%1$s).</string>
     <string name="gemini_api_key_valid_rate_limited">API-ключ действителен, но сейчас действует лимит запросов (HTTP 429).</string>
     <string name="gemini_model_test_success">Модель %1$s ответила OK за %2$d мс.</string>
+
+    <!-- Gemini P1/P2: Timeout, Top-K/Top-P, Connection Test, Expanded Diagnostics History -->
+    <string name="gemini_timeout_title">Тайм-аут запроса</string>
+    <string name="gemini_timeout_summary">Максимальное общее время ожидания ответа Gemini (включая повторы)</string>
+    <string name="gemini_timeout_seconds_format">%1$d с</string>
+    <string name="gemini_advanced_generation_title">Расширенные параметры генерации</string>
+    <string name="gemini_advanced_generation_summary">Top-K: %1$s • Top-P: %2$s</string>
+    <string name="gemini_top_k_title">Top-K</string>
+    <string name="gemini_top_k_custom_hint">Целое число от 1 до 100</string>
+    <string name="gemini_top_p_title">Top-P</string>
+    <string name="gemini_top_p_custom_hint">Значение от 0.0 до 1.0</string>
+    <string name="gemini_sampling_api_default">По умолчанию API (не передавать)</string>
+    <string name="gemini_sampling_unsupported_summary">Автоматически не передаётся для %1$s (не используется API)</string>
+    <string name="gemini_connection_test_title">Проверка ключа и модели</string>
+    <string name="gemini_connection_test_summary">Бесплатная проверка API-ключа или тест генерации выбранной модели</string>
+    <string name="gemini_test_key_button">Проверить ключ (бесплатно)</string>
+    <string name="gemini_test_model_button">Тест выбранной модели</string>
+    <string name="gemini_test_in_progress">Проверка…</string>
+    <string name="gemini_thinking_fallback_format">%1$s → API default (не поддерживается %2$s)</string>
+    <string name="gemini_diag_history_title">История диагностики (до 20 запросов)</string>
+    <string name="gemini_diag_history_summary">Запросов: %1$d • Успешно: %2$d • Ошибок: %3$d</string>
+    <string name="gemini_diag_summary_header">Сводка</string>
+    <string name="gemini_diag_success_error_counts">Успешно: %1$d | Ошибок: %2$d</string>
+    <string name="gemini_diag_latency_stats">Сред.: %1$s | Мед.: %2$s | Мин.: %3$s | Макс.: %4$s</string>
+    <string name="gemini_diag_avg_thoughts">Среднее токенов рассуждений: %1$s</string>
+    <string name="gemini_diag_filter_all">Все</string>
+    <string name="gemini_diag_filter_proofread">Proofread</string>
+    <string name="gemini_diag_filter_key">Кнопка %1$d</string>
+    <string name="gemini_diag_attempts">Попыток</string>
+    <string name="gemini_diag_total_tokens">Всего токенов</string>
+    <string name="gemini_diag_requested_thinking">Запрошенный Thinking</string>
+    <string name="custom_ai_advanced_timeout">Тайм-аут запроса</string>
+    <string name="custom_ai_advanced_generation_toggle">Сэмплинг (Top-K / Top-P)</string>
 </resources>

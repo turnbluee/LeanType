@@ -5,6 +5,7 @@
 package helium314.keyboard.settings.screens
 
 import android.content.Context
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.material3.Button
@@ -33,6 +34,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -272,10 +274,57 @@ fun ConfigCustomAIKeyScreen(
     val initialKeywords = initialPrompt.split(" ").filter { it in allKeywords }.toSet()
     val initialCustomText = initialPrompt.split(" ").filter { it !in allKeywords }.joinToString(" ")
     
-    var customText by remember { mutableStateOf(initialCustomText) }
-    var tagText by remember { mutableStateOf(initialTag) }
-    var selectedKeywords by remember { mutableStateOf(initialKeywords) }
-    var geminiOverrides by remember { mutableStateOf(GeminiSettingsStore.getCustomKeyOverrides(prefs, index)) }
+    var customText by rememberSaveable { mutableStateOf(initialCustomText) }
+    var tagText by rememberSaveable { mutableStateOf(initialTag) }
+    var selectedKeywords by rememberSaveable { mutableStateOf(initialKeywords.toList()) }
+    val selectedKeywordsSet = selectedKeywords.toSet()
+
+    val overridesSaver = remember {
+        listSaver<GeminiCustomKeyOverrides, Any?>(
+            save = { o ->
+                listOf(
+                    o.model,
+                    o.thinkingLevel.prefValue,
+                    o.maxOutputTokens,
+                    o.temperaturePref,
+                    o.topKPref,
+                    o.topPPref,
+                    o.timeoutSeconds
+                )
+            },
+            restore = { list ->
+                GeminiCustomKeyOverrides(
+                    model = list.getOrNull(0) as? String,
+                    thinkingLevel = CustomThinkingLevelSetting.fromPrefValue(list.getOrNull(1) as? String),
+                    maxOutputTokens = list.getOrNull(2) as? Int,
+                    temperaturePref = (list.getOrNull(3) as? String) ?: GeminiSettingsStore.PARAM_INHERIT,
+                    topKPref = (list.getOrNull(4) as? String) ?: GeminiSettingsStore.PARAM_INHERIT,
+                    topPPref = (list.getOrNull(5) as? String) ?: GeminiSettingsStore.PARAM_INHERIT,
+                    timeoutSeconds = list.getOrNull(6) as? Int
+                )
+            }
+        )
+    }
+    var geminiOverrides by rememberSaveable(stateSaver = overridesSaver) {
+        mutableStateOf(GeminiSettingsStore.getCustomKeyOverrides(prefs, index))
+    }
+
+    fun persistAndExit() {
+        val finalPrompt = buildString {
+            if (customText.isNotBlank()) append(customText.trim())
+            if (customText.isNotBlank() && selectedKeywordsSet.isNotEmpty()) append(" ")
+            append(selectedKeywordsSet.joinToString(" "))
+        }
+        prefs.edit {
+            putString(prefKey, finalPrompt)
+            putString("pref_custom_ai_tag_$index", tagText.trim())
+        }
+        GeminiSettingsStore.saveCustomKeyOverrides(prefs, index, geminiOverrides)
+        updateToolbarKeyStatus(context, keyEnum, finalPrompt.isNotEmpty())
+        onClickBack()
+    }
+
+    BackHandler { persistAndExit() }
 
 
     val keywordDescriptions = mapOf(
@@ -310,20 +359,7 @@ fun ConfigCustomAIKeyScreen(
                 title = { Text(stringResource(R.string.custom_ai_keys_configure_title, index)) },
                 navigationIcon = {
                     androidx.compose.material3.IconButton(
-                        onClick = {
-                            val finalPrompt = buildString {
-                                if (customText.isNotBlank()) append(customText.trim())
-                                if (customText.isNotBlank() && selectedKeywords.isNotEmpty()) append(" ")
-                                append(selectedKeywords.joinToString(" "))
-                            }
-                            prefs.edit { 
-                                putString(prefKey, finalPrompt)
-                                putString("pref_custom_ai_tag_$index", tagText.trim())
-                            }
-                            GeminiSettingsStore.saveCustomKeyOverrides(prefs, index, geminiOverrides)
-                            updateToolbarKeyStatus(context, keyEnum, finalPrompt.isNotEmpty())
-                            onClickBack()
-                        }
+                        onClick = { persistAndExit() }
                     ) {
                         Icon(painterResource(R.drawable.ic_arrow_back), contentDescription = stringResource(android.R.string.cancel))
                     }
@@ -368,20 +404,7 @@ fun ConfigCustomAIKeyScreen(
                         }
                     }
                     Button(
-                        onClick = {
-                            val finalPrompt = buildString {
-                                if (customText.isNotBlank()) append(customText.trim())
-                                if (customText.isNotBlank() && selectedKeywords.isNotEmpty()) append(" ")
-                                append(selectedKeywords.joinToString(" "))
-                            }
-                            prefs.edit { 
-                                putString(prefKey, finalPrompt)
-                                putString("pref_custom_ai_tag_$index", tagText.trim())
-                            }
-                            GeminiSettingsStore.saveCustomKeyOverrides(prefs, index, geminiOverrides)
-                            updateToolbarKeyStatus(context, keyEnum, finalPrompt.isNotEmpty())
-                            onClickBack()
-                        },
+                        onClick = { persistAndExit() },
                         enabled = customText.isNotBlank(),
                         modifier = if (initialPrompt.isNotBlank()) Modifier.weight(1f) else Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp)
@@ -435,14 +458,14 @@ fun ConfigCustomAIKeyScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 (modes + modifiersList).forEach { (keyword, label) ->
-                    val isSelected = selectedKeywords.contains(keyword)
+                    val isSelected = selectedKeywordsSet.contains(keyword)
                     androidx.compose.material3.FilterChip(
                         selected = isSelected,
                         onClick = {
                             selectedKeywords = if (isSelected) {
-                                selectedKeywords - keyword
+                                (selectedKeywordsSet - keyword).toList()
                             } else {
-                                selectedKeywords + keyword
+                                (selectedKeywordsSet + keyword).toList()
                             }
                         },
                         label = { Text(label) },
@@ -455,7 +478,7 @@ fun ConfigCustomAIKeyScreen(
             }
 
             // Keyword descriptions
-            if (selectedKeywords.isNotEmpty()) {
+            if (selectedKeywordsSet.isNotEmpty()) {
                 androidx.compose.material3.Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(
@@ -477,7 +500,7 @@ fun ConfigCustomAIKeyScreen(
                             style = MaterialTheme.typography.titleSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
-                        selectedKeywords.forEach { keyword ->
+                        selectedKeywordsSet.forEach { keyword ->
                             val descriptionText = buildAnnotatedString {
                                 pushStyle(SpanStyle(color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold))
                                 append(keyword)
@@ -521,14 +544,18 @@ private fun CustomAIKeyAdvancedSection(
         prefs.getInt(Settings.PREF_CLOUD_AI_MAX_TOKENS, Defaults.PREF_CLOUD_AI_MAX_TOKENS)
     }
     val globalTempPref = remember(context) { GeminiSettingsStore.getGlobalTemperaturePref(prefs) }
+    val globalTopKPref = remember(context) { GeminiSettingsStore.getGlobalTopKPref(prefs) }
+    val globalTopPPref = remember(context) { GeminiSettingsStore.getGlobalTopPPref(prefs) }
+    val globalTimeoutSec = remember(context) { GeminiSettingsStore.getGlobalTimeoutSeconds(prefs) }
 
     val effectiveModel = overrides.model?.takeIf { it.isNotBlank() } ?: globalModel
     val modelCaps = remember(effectiveModel) { GeminiModelCapabilities.forModel(effectiveModel) }
-    val globalThinkingForModel = remember(effectiveModel) {
-        GeminiSettingsStore.getGlobalThinkingLevel(prefs, effectiveModel)
+    val globalThinkingForModel = remember(globalModel) {
+        GeminiSettingsStore.getGlobalThinkingLevel(prefs, globalModel)
     }
 
     var expanded by rememberSaveable { mutableStateOf(false) }
+    var samplingExpanded by rememberSaveable { mutableStateOf(false) }
     var availableModels by remember { mutableStateOf(ProofreadService.AVAILABLE_MODELS) }
     var modelsLoading by remember { mutableStateOf(false) }
     var modelsFetched by remember { mutableStateOf(false) }
@@ -552,6 +579,11 @@ private fun CustomAIKeyAdvancedSection(
     var showCustomTokensDialog by rememberSaveable { mutableStateOf(false) }
     var showTempDialog by rememberSaveable { mutableStateOf(false) }
     var showCustomTempDialog by rememberSaveable { mutableStateOf(false) }
+    var showTopKDialog by rememberSaveable { mutableStateOf(false) }
+    var showCustomTopKDialog by rememberSaveable { mutableStateOf(false) }
+    var showTopPDialog by rememberSaveable { mutableStateOf(false) }
+    var showCustomTopPDialog by rememberSaveable { mutableStateOf(false) }
+    var showTimeoutDialog by rememberSaveable { mutableStateOf(false) }
 
     fun thinkingLevelLabel(level: GeminiThinkingLevel): String = when (level) {
         GeminiThinkingLevel.DEFAULT -> context.getString(R.string.gemini_thinking_level_default)
@@ -657,9 +689,22 @@ private fun CustomAIKeyAdvancedSection(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-                    // 2. Thinking Level
+                    // 2. Thinking Level (displays effective fallback if current model doesn't support chosen/inherited level)
+                    val requestedThinking = overrides.thinkingLevel.toThinkingLevelOrNull() ?: globalThinkingForModel
                     val thinkingValueDesc = when (modelCaps.thinkingMode) {
-                        ThinkingSupportMode.THINKING_LEVEL -> customThinkingLabel(overrides.thinkingLevel)
+                        ThinkingSupportMode.THINKING_LEVEL -> {
+                            if (requestedThinking != GeminiThinkingLevel.DEFAULT &&
+                                !modelCaps.supportsThinkingLevel(requestedThinking)
+                            ) {
+                                context.getString(
+                                    R.string.gemini_thinking_fallback_format,
+                                    customThinkingLabel(overrides.thinkingLevel),
+                                    effectiveModel
+                                )
+                            } else {
+                                customThinkingLabel(overrides.thinkingLevel)
+                            }
+                        }
                         ThinkingSupportMode.THINKING_BUDGET_ONLY ->
                             context.getString(R.string.gemini_thinking_budget_only_summary, effectiveModel)
                         ThinkingSupportMode.NONE ->
@@ -689,7 +734,22 @@ private fun CustomAIKeyAdvancedSection(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-                    // 4. Temperature
+                    // 4. Request timeout
+                    val timeoutValueDesc = overrides.timeoutSeconds?.let {
+                        context.getString(R.string.gemini_timeout_seconds_format, it)
+                    } ?: context.getString(
+                        R.string.custom_ai_inherit_global_with_value,
+                        context.getString(R.string.gemini_timeout_seconds_format, globalTimeoutSec)
+                    )
+                    AdvancedSettingRow(
+                        title = stringResource(R.string.custom_ai_advanced_timeout),
+                        value = timeoutValueDesc,
+                        onClick = { showTimeoutDialog = true }
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    // 5. Temperature
                     val tempValueDesc = if (!modelCaps.supportsTemperature) {
                         context.getString(R.string.gemini_temperature_unsupported_summary, effectiveModel)
                     } else {
@@ -701,6 +761,44 @@ private fun CustomAIKeyAdvancedSection(
                         enabled = modelCaps.supportsTemperature,
                         onClick = { showTempDialog = true }
                     )
+
+                    // 6. Collapsible Top-K / Top-P (only expanded on demand)
+                    if (modelCaps.supportsTopK || modelCaps.supportsTopP) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        fun samplingOverrideDesc(pref: String, globalVal: String): String = when (pref) {
+                            GeminiSettingsStore.PARAM_INHERIT -> {
+                                val g = if (globalVal == GeminiSettingsStore.PARAM_API_DEFAULT) {
+                                    context.getString(R.string.gemini_sampling_api_default)
+                                } else globalVal
+                                context.getString(R.string.custom_ai_inherit_global_with_value, g)
+                            }
+                            GeminiSettingsStore.PARAM_API_DEFAULT -> context.getString(R.string.gemini_sampling_api_default)
+                            else -> pref
+                        }
+                        AdvancedSettingRow(
+                            title = stringResource(R.string.custom_ai_advanced_generation_toggle),
+                            value = context.getString(
+                                R.string.gemini_advanced_generation_summary,
+                                samplingOverrideDesc(overrides.topKPref, globalTopKPref),
+                                samplingOverrideDesc(overrides.topPPref, globalTopPPref)
+                            ),
+                            onClick = { samplingExpanded = !samplingExpanded }
+                        )
+                        if (samplingExpanded) {
+                            AdvancedSettingRow(
+                                title = stringResource(R.string.gemini_top_k_title),
+                                value = samplingOverrideDesc(overrides.topKPref, globalTopKPref),
+                                enabled = modelCaps.supportsTopK,
+                                onClick = { showTopKDialog = true }
+                            )
+                            AdvancedSettingRow(
+                                title = stringResource(R.string.gemini_top_p_title),
+                                value = samplingOverrideDesc(overrides.topPPref, globalTopPPref),
+                                enabled = modelCaps.supportsTopP,
+                                onClick = { showTopPDialog = true }
+                            )
+                        }
+                    }
 
                     if (overrides.hasAnyOverride()) {
                         Row(
@@ -899,6 +997,114 @@ private fun CustomAIKeyAdvancedSection(
             ) "" else overrides.temperaturePref,
             keyboardType = KeyboardType.Decimal,
             checkTextValid = { GeminiSettingsStore.parseTemperature(it) != null }
+        )
+    }
+
+    // Dialog 5: Timeout override picker
+    if (showTimeoutDialog) {
+        val inheritTimeout = 0
+        val items = buildList {
+            add(context.getString(R.string.custom_ai_inherit_global) to inheritTimeout)
+            GeminiSettingsStore.TIMEOUT_PRESETS_SECONDS.forEach { sec ->
+                add(context.getString(R.string.gemini_timeout_seconds_format, sec) to sec)
+            }
+        }
+        val selected = overrides.timeoutSeconds ?: inheritTimeout
+        ListPickerDialog(
+            onDismissRequest = { showTimeoutDialog = false },
+            items = items,
+            onItemSelected = { chosen ->
+                showTimeoutDialog = false
+                onOverridesChanged(overrides.copy(timeoutSeconds = chosen.second.takeIf { it > 0 }))
+            },
+            selectedItem = items.firstOrNull { it.second == selected },
+            title = { Text(stringResource(R.string.custom_ai_advanced_timeout)) },
+            getItemName = { it.first },
+            allowSearch = false
+        )
+    }
+
+    // Dialog 6: Top-K override picker
+    if (showTopKDialog && modelCaps.supportsTopK) {
+        val customTopKVal = "__custom_topk__"
+        val items = buildList {
+            add(context.getString(R.string.custom_ai_inherit_global) to GeminiSettingsStore.PARAM_INHERIT)
+            add(context.getString(R.string.gemini_sampling_api_default) to GeminiSettingsStore.PARAM_API_DEFAULT)
+            GeminiSettingsStore.TOP_K_PRESETS.forEach { add(it to it) }
+            add(context.getString(R.string.gemini_temperature_custom_option) to customTopKVal)
+        }
+        ListPickerDialog(
+            onDismissRequest = { showTopKDialog = false },
+            items = items,
+            onItemSelected = { chosen ->
+                showTopKDialog = false
+                if (chosen.second == customTopKVal) showCustomTopKDialog = true
+                else onOverridesChanged(overrides.copy(topKPref = chosen.second))
+            },
+            selectedItem = items.firstOrNull { it.second == overrides.topKPref } ?: items.last(),
+            title = { Text(stringResource(R.string.gemini_top_k_title)) },
+            getItemName = { it.first },
+            allowSearch = false
+        )
+    }
+
+    if (showCustomTopKDialog) {
+        TextInputDialog(
+            onDismissRequest = { showCustomTopKDialog = false },
+            onConfirmed = { input ->
+                val parsed = GeminiSettingsStore.parseTopK(input)
+                if (parsed != null) onOverridesChanged(overrides.copy(topKPref = parsed.toString()))
+                showCustomTopKDialog = false
+            },
+            title = { Text(stringResource(R.string.gemini_top_k_title)) },
+            textInputLabel = { Text(stringResource(R.string.gemini_top_k_custom_hint)) },
+            initialText = if (overrides.topKPref == GeminiSettingsStore.PARAM_INHERIT ||
+                overrides.topKPref == GeminiSettingsStore.PARAM_API_DEFAULT
+            ) "" else overrides.topKPref,
+            keyboardType = KeyboardType.Number,
+            checkTextValid = { GeminiSettingsStore.parseTopK(it) != null }
+        )
+    }
+
+    // Dialog 7: Top-P override picker
+    if (showTopPDialog && modelCaps.supportsTopP) {
+        val customTopPVal = "__custom_topp__"
+        val items = buildList {
+            add(context.getString(R.string.custom_ai_inherit_global) to GeminiSettingsStore.PARAM_INHERIT)
+            add(context.getString(R.string.gemini_sampling_api_default) to GeminiSettingsStore.PARAM_API_DEFAULT)
+            GeminiSettingsStore.TOP_P_PRESETS.forEach { add(it to it) }
+            add(context.getString(R.string.gemini_temperature_custom_option) to customTopPVal)
+        }
+        ListPickerDialog(
+            onDismissRequest = { showTopPDialog = false },
+            items = items,
+            onItemSelected = { chosen ->
+                showTopPDialog = false
+                if (chosen.second == customTopPVal) showCustomTopPDialog = true
+                else onOverridesChanged(overrides.copy(topPPref = chosen.second))
+            },
+            selectedItem = items.firstOrNull { it.second == overrides.topPPref } ?: items.last(),
+            title = { Text(stringResource(R.string.gemini_top_p_title)) },
+            getItemName = { it.first },
+            allowSearch = false
+        )
+    }
+
+    if (showCustomTopPDialog) {
+        TextInputDialog(
+            onDismissRequest = { showCustomTopPDialog = false },
+            onConfirmed = { input ->
+                val parsed = GeminiSettingsStore.parseTopP(input)
+                if (parsed != null) onOverridesChanged(overrides.copy(topPPref = GeminiSettingsStore.formatDecimal(parsed)))
+                showCustomTopPDialog = false
+            },
+            title = { Text(stringResource(R.string.gemini_top_p_title)) },
+            textInputLabel = { Text(stringResource(R.string.gemini_top_p_custom_hint)) },
+            initialText = if (overrides.topPPref == GeminiSettingsStore.PARAM_INHERIT ||
+                overrides.topPPref == GeminiSettingsStore.PARAM_API_DEFAULT
+            ) "" else overrides.topPPref,
+            keyboardType = KeyboardType.Decimal,
+            checkTextValid = { GeminiSettingsStore.parseTopP(it) != null }
         )
     }
 }

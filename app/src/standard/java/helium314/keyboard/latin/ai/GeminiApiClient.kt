@@ -506,14 +506,18 @@ class GeminiApiClient(
         error: GeminiApiError
     ): GeminiRequestStats = GeminiRequestStats(
         timestampMs = clockMs(),
+        customKeyIndex = config.customKeyIndex,
         model = config.model,
+        requestedThinkingLevel = config.requestedThinkingLevel.apiValue ?: "DEFAULT",
         sentThinkingLevel = config.effectiveThinkingLevel?.apiValue,
         durationMs = durationMs.coerceAtLeast(0L),
         httpStatus = error.httpStatus,
         promptTokens = null,
         outputTokens = null,
         thoughtsTokens = null,
+        totalTokens = null,
         finishReason = error.finishReason,
+        attempts = error.attempts,
         errorCategory = error.type.name,
         isSuccess = false
     )
@@ -647,6 +651,7 @@ class GeminiApiClient(
             val promptTokens = usage?.optIntOrNull("promptTokenCount")
             val outputTokens = usage?.optIntOrNull("candidatesTokenCount")
             val thoughtsTokens = usage?.optIntOrNull("thoughtsTokenCount")
+            val totalTokens = usage?.optIntOrNull("totalTokenCount")
 
             val promptFeedback = root.optJSONObject("promptFeedback")
             val rawBlockReason = promptFeedback?.optStringOrNull("blockReason")
@@ -806,14 +811,18 @@ class GeminiApiClient(
 
             val stats = GeminiRequestStats(
                 timestampMs = timestampMs,
+                customKeyIndex = config.customKeyIndex,
                 model = config.model,
+                requestedThinkingLevel = config.requestedThinkingLevel.apiValue ?: "DEFAULT",
                 sentThinkingLevel = config.effectiveThinkingLevel?.apiValue,
                 durationMs = durationMs,
                 httpStatus = httpStatus,
                 promptTokens = promptTokens,
                 outputTokens = outputTokens,
                 thoughtsTokens = thoughtsTokens,
+                totalTokens = totalTokens,
                 finishReason = finishReason,
+                attempts = attempts,
                 errorCategory = null,
                 isSuccess = true
             )

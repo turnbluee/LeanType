@@ -73,9 +73,12 @@ private fun StandardAIIntegrationScreen(onClickBack: () -> Unit) {
             "GEMINI" -> {
                 add(SettingsWithoutKey.GEMINI_API_KEY)
                 add(SettingsWithoutKey.GEMINI_MODEL)
+                add(SettingsWithoutKey.GEMINI_CONNECTION_TEST)
                 add(SettingsWithoutKey.GEMINI_THINKING_LEVEL)
                 add(SettingsWithoutKey.CLOUD_AI_MAX_TOKENS)
                 add(SettingsWithoutKey.GEMINI_TEMPERATURE)
+                add(SettingsWithoutKey.GEMINI_ADVANCED_GENERATION)
+                add(SettingsWithoutKey.GEMINI_TIMEOUT)
                 add(SettingsWithoutKey.GEMINI_AUTO_RETRY)
                 add(SettingsWithoutKey.GEMINI_DIAGNOSTICS)
                 add(SettingsWithoutKey.GEMINI_LAST_REQUEST_STATS)

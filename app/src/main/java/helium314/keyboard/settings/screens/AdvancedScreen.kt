@@ -11,7 +11,10 @@ import android.content.Intent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -114,7 +117,9 @@ private val translationSettingKeys = setOf(
 )
 private val aiIntegrationSettingKeys = setOf(
     SettingsWithoutKey.GEMINI_API_KEY, SettingsWithoutKey.GEMINI_MODEL, SettingsWithoutKey.AI_PROVIDER,
+    SettingsWithoutKey.GEMINI_CONNECTION_TEST,
     SettingsWithoutKey.GEMINI_THINKING_LEVEL, SettingsWithoutKey.GEMINI_TEMPERATURE,
+    SettingsWithoutKey.GEMINI_ADVANCED_GENERATION, SettingsWithoutKey.GEMINI_TIMEOUT,
     SettingsWithoutKey.GEMINI_AUTO_RETRY, SettingsWithoutKey.GEMINI_DIAGNOSTICS,
     SettingsWithoutKey.GEMINI_LAST_REQUEST_STATS,
     SettingsWithoutKey.GROQ_TOKEN, SettingsWithoutKey.GROQ_MODEL,
@@ -384,7 +389,15 @@ private fun createAdvancedSettings(context: Context) = listOfNotNull(
             helium314.keyboard.latin.ai.GeminiThinkingLevel.DEFAULT
         }
         val description = when (capabilities.thinkingMode) {
-            helium314.keyboard.latin.ai.ThinkingSupportMode.THINKING_LEVEL -> levelLabel(effectiveDisplayLevel)
+            helium314.keyboard.latin.ai.ThinkingSupportMode.THINKING_LEVEL -> {
+                if (selectedLevel != helium314.keyboard.latin.ai.GeminiThinkingLevel.DEFAULT &&
+                    !capabilities.supportsThinkingLevel(selectedLevel)
+                ) {
+                    ctx.getString(R.string.gemini_thinking_fallback_format, levelLabel(selectedLevel), currentModel)
+                } else {
+                    levelLabel(effectiveDisplayLevel)
+                }
+            }
             helium314.keyboard.latin.ai.ThinkingSupportMode.THINKING_BUDGET_ONLY ->
                 ctx.getString(R.string.gemini_thinking_budget_only_summary, currentModel)
             helium314.keyboard.latin.ai.ThinkingSupportMode.NONE ->
@@ -491,6 +504,260 @@ private fun createAdvancedSettings(context: Context) = listOfNotNull(
             )
         }
     },
+    Setting(context, SettingsWithoutKey.GEMINI_CONNECTION_TEST, R.string.gemini_connection_test_title, R.string.gemini_connection_test_summary) { setting ->
+        val ctx = LocalContext.current
+        val service = remember { helium314.keyboard.latin.utils.ProofreadService(ctx) }
+        val scope = androidx.compose.runtime.rememberCoroutineScope()
+        var showDialog by rememberSaveable { mutableStateOf(false) }
+        var isTesting by remember { mutableStateOf(false) }
+        var statusText by remember { mutableStateOf<String?>(null) }
+
+        Preference(
+            name = setting.title,
+            description = setting.description,
+            onClick = {
+                statusText = null
+                showDialog = true
+            }
+        )
+
+        if (showDialog) {
+            ConfirmationDialog(
+                onDismissRequest = { if (!isTesting) showDialog = false },
+                onConfirmed = { if (!isTesting) showDialog = false },
+                title = { Text(setting.title) },
+                content = {
+                    androidx.compose.foundation.layout.Column(
+                        verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)
+                    ) {
+                        androidx.compose.material3.Button(
+                            enabled = !isTesting,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                isTesting = true
+                                statusText = ctx.getString(R.string.gemini_test_in_progress)
+                                scope.launch {
+                                    val res = service.testApiKey()
+                                    statusText = res.fold(
+                                        onSuccess = { it },
+                                        onFailure = { it.message ?: ctx.getString(R.string.gemini_err_unknown, "error") }
+                                    )
+                                    isTesting = false
+                                }
+                            }
+                        ) {
+                            Text(stringResource(R.string.gemini_test_key_button))
+                        }
+                        androidx.compose.material3.OutlinedButton(
+                            enabled = !isTesting,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                isTesting = true
+                                statusText = ctx.getString(R.string.gemini_test_in_progress)
+                                scope.launch {
+                                    val res = service.testSelectedModel()
+                                    statusText = res.fold(
+                                        onSuccess = { it },
+                                        onFailure = { it.message ?: ctx.getString(R.string.gemini_err_unknown, "error") }
+                                    )
+                                    isTesting = false
+                                }
+                            }
+                        ) {
+                            Text(stringResource(R.string.gemini_test_model_button))
+                        }
+                        if (statusText != null) {
+                            Text(
+                                text = statusText!!,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                        }
+                    }
+                }
+            )
+        }
+    },
+    Setting(context, SettingsWithoutKey.GEMINI_ADVANCED_GENERATION, R.string.gemini_advanced_generation_title) { setting ->
+        val ctx = LocalContext.current
+        val prefs = ctx.prefs()
+        val service = remember { helium314.keyboard.latin.utils.ProofreadService(ctx) }
+        val modelRev by helium314.keyboard.latin.ai.GeminiSettingsStore.modelRevision.collectAsState()
+        val currentModel = remember(modelRev) { service.getModelName() }
+        val capabilities = remember(currentModel) { helium314.keyboard.latin.ai.GeminiModelCapabilities.forModel(currentModel) }
+
+        var topKPref by remember { mutableStateOf(helium314.keyboard.latin.ai.GeminiSettingsStore.getGlobalTopKPref(prefs)) }
+        var topPPref by remember { mutableStateOf(helium314.keyboard.latin.ai.GeminiSettingsStore.getGlobalTopPPref(prefs)) }
+        var showMenuDialog by rememberSaveable { mutableStateOf(false) }
+        var showTopKDialog by rememberSaveable { mutableStateOf(false) }
+        var showCustomTopKDialog by rememberSaveable { mutableStateOf(false) }
+        var showTopPDialog by rememberSaveable { mutableStateOf(false) }
+        var showCustomTopPDialog by rememberSaveable { mutableStateOf(false) }
+
+        val supported = capabilities.supportsTopK || capabilities.supportsTopP
+        fun labelOrApiDefault(v: String) =
+            if (v == helium314.keyboard.latin.ai.GeminiSettingsStore.PARAM_API_DEFAULT) {
+                ctx.getString(R.string.gemini_sampling_api_default)
+            } else v
+
+        val summary = if (!supported) {
+            ctx.getString(R.string.gemini_sampling_unsupported_summary, currentModel)
+        } else {
+            ctx.getString(R.string.gemini_advanced_generation_summary, labelOrApiDefault(topKPref), labelOrApiDefault(topPPref))
+        }
+
+        Preference(
+            name = setting.title,
+            description = summary,
+            enabled = supported,
+            onClick = { showMenuDialog = true }
+        )
+
+        if (showMenuDialog && supported) {
+            ConfirmationDialog(
+                onDismissRequest = { showMenuDialog = false },
+                onConfirmed = { showMenuDialog = false },
+                title = { Text(setting.title) },
+                content = {
+                    androidx.compose.foundation.layout.Column {
+                        Preference(
+                            name = stringResource(R.string.gemini_top_k_title),
+                            description = labelOrApiDefault(topKPref),
+                            enabled = capabilities.supportsTopK,
+                            onClick = { showTopKDialog = true }
+                        )
+                        Preference(
+                            name = stringResource(R.string.gemini_top_p_title),
+                            description = labelOrApiDefault(topPPref),
+                            enabled = capabilities.supportsTopP,
+                            onClick = { showTopPDialog = true }
+                        )
+                    }
+                }
+            )
+        }
+
+        if (showTopKDialog) {
+            val customVal = "__custom_topk__"
+            val items = buildList {
+                add(ctx.getString(R.string.gemini_sampling_api_default) to helium314.keyboard.latin.ai.GeminiSettingsStore.PARAM_API_DEFAULT)
+                helium314.keyboard.latin.ai.GeminiSettingsStore.TOP_K_PRESETS.forEach { add(it to it) }
+                add(ctx.getString(R.string.gemini_temperature_custom_option) to customVal)
+            }
+            ListPickerDialog(
+                onDismissRequest = { showTopKDialog = false },
+                items = items,
+                onItemSelected = { chosen ->
+                    showTopKDialog = false
+                    if (chosen.second == customVal) showCustomTopKDialog = true
+                    else {
+                        helium314.keyboard.latin.ai.GeminiSettingsStore.setGlobalTopKPref(prefs, chosen.second)
+                        topKPref = helium314.keyboard.latin.ai.GeminiSettingsStore.getGlobalTopKPref(prefs)
+                    }
+                },
+                selectedItem = items.firstOrNull { it.second == topKPref } ?: items.last(),
+                title = { Text(stringResource(R.string.gemini_top_k_title)) },
+                getItemName = { it.first },
+                allowSearch = false
+            )
+        }
+
+        if (showCustomTopKDialog) {
+            TextInputDialog(
+                onDismissRequest = { showCustomTopKDialog = false },
+                onConfirmed = { input ->
+                    val parsed = helium314.keyboard.latin.ai.GeminiSettingsStore.parseTopK(input)
+                    if (parsed != null) {
+                        helium314.keyboard.latin.ai.GeminiSettingsStore.setGlobalTopKPref(prefs, parsed.toString())
+                        topKPref = parsed.toString()
+                    }
+                    showCustomTopKDialog = false
+                },
+                title = { Text(stringResource(R.string.gemini_top_k_title)) },
+                textInputLabel = { Text(stringResource(R.string.gemini_top_k_custom_hint)) },
+                initialText = if (topKPref == helium314.keyboard.latin.ai.GeminiSettingsStore.PARAM_API_DEFAULT) "" else topKPref,
+                keyboardType = androidx.compose.ui.text.input.KeyboardType.Number,
+                checkTextValid = { helium314.keyboard.latin.ai.GeminiSettingsStore.parseTopK(it) != null }
+            )
+        }
+
+        if (showTopPDialog) {
+            val customVal = "__custom_topp__"
+            val items = buildList {
+                add(ctx.getString(R.string.gemini_sampling_api_default) to helium314.keyboard.latin.ai.GeminiSettingsStore.PARAM_API_DEFAULT)
+                helium314.keyboard.latin.ai.GeminiSettingsStore.TOP_P_PRESETS.forEach { add(it to it) }
+                add(ctx.getString(R.string.gemini_temperature_custom_option) to customVal)
+            }
+            ListPickerDialog(
+                onDismissRequest = { showTopPDialog = false },
+                items = items,
+                onItemSelected = { chosen ->
+                    showTopPDialog = false
+                    if (chosen.second == customVal) showCustomTopPDialog = true
+                    else {
+                        helium314.keyboard.latin.ai.GeminiSettingsStore.setGlobalTopPPref(prefs, chosen.second)
+                        topPPref = helium314.keyboard.latin.ai.GeminiSettingsStore.getGlobalTopPPref(prefs)
+                    }
+                },
+                selectedItem = items.firstOrNull { it.second == topPPref } ?: items.last(),
+                title = { Text(stringResource(R.string.gemini_top_p_title)) },
+                getItemName = { it.first },
+                allowSearch = false
+            )
+        }
+
+        if (showCustomTopPDialog) {
+            TextInputDialog(
+                onDismissRequest = { showCustomTopPDialog = false },
+                onConfirmed = { input ->
+                    val parsed = helium314.keyboard.latin.ai.GeminiSettingsStore.parseTopP(input)
+                    if (parsed != null) {
+                        val formatted = helium314.keyboard.latin.ai.GeminiSettingsStore.formatDecimal(parsed)
+                        helium314.keyboard.latin.ai.GeminiSettingsStore.setGlobalTopPPref(prefs, formatted)
+                        topPPref = formatted
+                    }
+                    showCustomTopPDialog = false
+                },
+                title = { Text(stringResource(R.string.gemini_top_p_title)) },
+                textInputLabel = { Text(stringResource(R.string.gemini_top_p_custom_hint)) },
+                initialText = if (topPPref == helium314.keyboard.latin.ai.GeminiSettingsStore.PARAM_API_DEFAULT) "" else topPPref,
+                keyboardType = androidx.compose.ui.text.input.KeyboardType.Decimal,
+                checkTextValid = { helium314.keyboard.latin.ai.GeminiSettingsStore.parseTopP(it) != null }
+            )
+        }
+    },
+    Setting(context, SettingsWithoutKey.GEMINI_TIMEOUT, R.string.gemini_timeout_title, R.string.gemini_timeout_summary) { setting ->
+        val ctx = LocalContext.current
+        val prefs = ctx.prefs()
+        var timeoutSec by remember { mutableStateOf(helium314.keyboard.latin.ai.GeminiSettingsStore.getGlobalTimeoutSeconds(prefs)) }
+        var showDialog by rememberSaveable { mutableStateOf(false) }
+
+        val items = helium314.keyboard.latin.ai.GeminiSettingsStore.TIMEOUT_PRESETS_SECONDS.map { sec ->
+            ctx.getString(R.string.gemini_timeout_seconds_format, sec) to sec
+        }
+
+        Preference(
+            name = setting.title,
+            description = ctx.getString(R.string.gemini_timeout_seconds_format, timeoutSec),
+            onClick = { showDialog = true }
+        )
+
+        if (showDialog) {
+            ListPickerDialog(
+                onDismissRequest = { showDialog = false },
+                items = items,
+                onItemSelected = { chosen ->
+                    showDialog = false
+                    timeoutSec = chosen.second
+                    helium314.keyboard.latin.ai.GeminiSettingsStore.setGlobalTimeoutSeconds(prefs, chosen.second)
+                },
+                selectedItem = items.firstOrNull { it.second == timeoutSec },
+                title = { Text(setting.title) },
+                getItemName = { it.first },
+                allowSearch = false
+            )
+        }
+    },
     Setting(context, SettingsWithoutKey.GEMINI_AUTO_RETRY, R.string.gemini_auto_retry_title, R.string.gemini_auto_retry_summary) { setting ->
         SwitchPreference(
             name = setting.title,
@@ -507,65 +774,176 @@ private fun createAdvancedSettings(context: Context) = listOfNotNull(
             description = setting.description
         )
     },
-    Setting(context, SettingsWithoutKey.GEMINI_LAST_REQUEST_STATS, R.string.gemini_last_stats_title) { setting ->
+    Setting(context, SettingsWithoutKey.GEMINI_LAST_REQUEST_STATS, R.string.gemini_diag_history_title) { setting ->
         val ctx = LocalContext.current
         val prefs = ctx.prefs()
-        var stats by remember { mutableStateOf(helium314.keyboard.latin.ai.GeminiDiagnosticsStore.getLastStats(prefs)) }
+        var history by remember { mutableStateOf(helium314.keyboard.latin.ai.GeminiDiagnosticsStore.getHistory(prefs)) }
         var showDialog by rememberSaveable { mutableStateOf(false) }
+        var keyFilter by rememberSaveable { mutableStateOf(helium314.keyboard.latin.ai.GeminiDiagnosticsStore.KEY_FILTER_ALL) }
+        var modelFilter by rememberSaveable { mutableStateOf<String?>(null) }
 
         val na = ctx.getString(R.string.gemini_last_stats_na)
-        val summary = stats?.let { s ->
+        val totalSummary = remember(history) { helium314.keyboard.latin.ai.GeminiDiagnosticsStore.computeSummary(history) }
+        val summaryLine = if (history.isEmpty()) {
+            ctx.getString(R.string.gemini_last_stats_summary_empty)
+        } else {
             ctx.getString(
-                R.string.gemini_last_stats_summary_format,
-                s.model,
-                s.durationMs,
-                s.httpStatus?.toString() ?: na
+                R.string.gemini_diag_history_summary,
+                totalSummary.totalCount,
+                totalSummary.successCount,
+                totalSummary.errorCount
             )
-        } ?: ctx.getString(R.string.gemini_last_stats_summary_empty)
+        }
 
         Preference(
             name = setting.title,
-            description = summary,
+            description = summaryLine,
             onClick = {
-                stats = helium314.keyboard.latin.ai.GeminiDiagnosticsStore.getLastStats(prefs)
+                history = helium314.keyboard.latin.ai.GeminiDiagnosticsStore.getHistory(prefs)
                 showDialog = true
             }
         )
 
         if (showDialog) {
-            val current = stats
+            val filtered = helium314.keyboard.latin.ai.GeminiDiagnosticsStore.filter(history, keyFilter, modelFilter)
+            val statsSummary = helium314.keyboard.latin.ai.GeminiDiagnosticsStore.computeSummary(filtered)
+            val distinctKeys = remember(history) {
+                history.map { it.customKeyIndex ?: helium314.keyboard.latin.ai.GeminiDiagnosticsStore.KEY_FILTER_PROOFREAD }
+                    .distinct()
+                    .sorted()
+            }
+            val distinctModels = remember(history) { history.map { it.model }.distinct().sorted() }
+            val timeFormat = remember { java.text.SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
+
+            fun fmtMs(v: Long?) = v?.let { ctx.getString(R.string.gemini_duration_ms_format, it) } ?: na
+
             ConfirmationDialog(
                 onDismissRequest = { showDialog = false },
                 onConfirmed = { showDialog = false },
-                title = { Text(stringResource(R.string.gemini_last_stats_dialog_title)) },
-                neutralButtonText = if (current != null) stringResource(R.string.gemini_last_stats_clear) else null,
+                title = { Text(stringResource(R.string.gemini_diag_history_title)) },
+                neutralButtonText = if (history.isNotEmpty()) stringResource(R.string.gemini_last_stats_clear) else null,
                 onNeutral = {
                     helium314.keyboard.latin.ai.GeminiDiagnosticsStore.clear(prefs)
-                    stats = null
+                    history = emptyList()
+                    keyFilter = helium314.keyboard.latin.ai.GeminiDiagnosticsStore.KEY_FILTER_ALL
+                    modelFilter = null
                 },
                 content = {
-                    if (current == null) {
+                    if (history.isEmpty()) {
                         Text(stringResource(R.string.gemini_last_stats_summary_empty))
                     } else {
-                        androidx.compose.foundation.layout.Column {
-                            val rows = listOfNotNull(
-                                ctx.getString(R.string.gemini_last_stats_model) to current.model,
-                                ctx.getString(R.string.gemini_last_stats_thinking) to (
-                                    current.sentThinkingLevel ?: ctx.getString(R.string.gemini_last_stats_thinking_omitted)
-                                ),
-                                ctx.getString(R.string.gemini_last_stats_duration) to ctx.getString(R.string.gemini_duration_ms_format, current.durationMs),
-                                ctx.getString(R.string.gemini_last_stats_http) to (current.httpStatus?.toString() ?: na),
-                                ctx.getString(R.string.gemini_last_stats_prompt_tokens) to (current.promptTokens?.toString() ?: na),
-                                ctx.getString(R.string.gemini_last_stats_output_tokens) to (current.outputTokens?.toString() ?: na),
-                                ctx.getString(R.string.gemini_last_stats_thoughts_tokens) to (current.thoughtsTokens?.toString() ?: na),
-                                ctx.getString(R.string.gemini_last_stats_finish_reason) to (current.finishReason ?: na),
-                                current.errorCategory?.let { ctx.getString(R.string.gemini_last_stats_error) to it }
+                        androidx.compose.foundation.layout.Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 420.dp)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(8.dp)
+                        ) {
+                            // Summary block
+                            Text(
+                                text = stringResource(R.string.gemini_diag_summary_header),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary
                             )
-                            rows.forEach { (label, value) ->
-                                Text(
-                                    text = "$label: $value",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.padding(vertical = 2.dp)
+                            Text(
+                                text = ctx.getString(R.string.gemini_diag_success_error_counts, statsSummary.successCount, statsSummary.errorCount),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                text = ctx.getString(
+                                    R.string.gemini_diag_latency_stats,
+                                    fmtMs(statsSummary.avgSuccessDurationMs),
+                                    fmtMs(statsSummary.medianSuccessDurationMs),
+                                    fmtMs(statsSummary.minSuccessDurationMs),
+                                    fmtMs(statsSummary.maxSuccessDurationMs)
+                                ),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            Text(
+                                text = ctx.getString(
+                                    R.string.gemini_diag_avg_thoughts,
+                                    statsSummary.avgThoughtsTokens?.toString() ?: na
+                                ),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+
+                            // Filter chips by AI button
+                            if (distinctKeys.size > 1) {
+                                androidx.compose.foundation.layout.FlowRow(
+                                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)
+                                ) {
+                                    androidx.compose.material3.FilterChip(
+                                        selected = keyFilter == helium314.keyboard.latin.ai.GeminiDiagnosticsStore.KEY_FILTER_ALL,
+                                        onClick = { keyFilter = helium314.keyboard.latin.ai.GeminiDiagnosticsStore.KEY_FILTER_ALL },
+                                        label = { Text(stringResource(R.string.gemini_diag_filter_all)) }
+                                    )
+                                    distinctKeys.forEach { k ->
+                                        val label = if (k == helium314.keyboard.latin.ai.GeminiDiagnosticsStore.KEY_FILTER_PROOFREAD) {
+                                            ctx.getString(R.string.gemini_diag_filter_proofread)
+                                        } else {
+                                            ctx.getString(R.string.gemini_diag_filter_key, k)
+                                        }
+                                        androidx.compose.material3.FilterChip(
+                                            selected = keyFilter == k,
+                                            onClick = { keyFilter = k },
+                                            label = { Text(label) }
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Filter chips by model
+                            if (distinctModels.size > 1) {
+                                androidx.compose.foundation.layout.FlowRow(
+                                    horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(6.dp)
+                                ) {
+                                    androidx.compose.material3.FilterChip(
+                                        selected = modelFilter == null,
+                                        onClick = { modelFilter = null },
+                                        label = { Text(stringResource(R.string.gemini_diag_filter_all)) }
+                                    )
+                                    distinctModels.forEach { m ->
+                                        androidx.compose.material3.FilterChip(
+                                            selected = modelFilter == m,
+                                            onClick = { modelFilter = m },
+                                            label = { Text(m) }
+                                        )
+                                    }
+                                }
+                            }
+
+                            androidx.compose.material3.HorizontalDivider()
+
+                            filtered.forEach { entry ->
+                                val keyLabel = entry.customKeyIndex?.let { ctx.getString(R.string.gemini_diag_filter_key, it) }
+                                    ?: ctx.getString(R.string.gemini_diag_filter_proofread)
+                                val timeStr = timeFormat.format(java.util.Date(entry.timestampMs))
+                                val sentThinking = entry.sentThinkingLevel ?: ctx.getString(R.string.gemini_last_stats_thinking_omitted)
+                                val reqThinking = entry.requestedThinkingLevel ?: na
+                                val statusLine = "$timeStr • $keyLabel • ${entry.model}"
+                                val metricsLine = buildString {
+                                    append("${fmtMs(entry.durationMs)} • HTTP ${entry.httpStatus ?: na} • ${ctx.getString(R.string.gemini_diag_attempts)}: ${entry.attempts}")
+                                    append("\n${ctx.getString(R.string.gemini_diag_requested_thinking)}: $reqThinking → $sentThinking")
+                                    append("\nTokens in/out/think/total: ${entry.promptTokens ?: na}/${entry.outputTokens ?: na}/${entry.thoughtsTokens ?: na}/${entry.totalTokens ?: na}")
+                                    append("\n${ctx.getString(R.string.gemini_last_stats_finish_reason)}: ${entry.finishReason ?: na}")
+                                    if (!entry.isSuccess && entry.errorCategory != null) {
+                                        append(" • ${entry.errorCategory}")
+                                    }
+                                }
+                                androidx.compose.foundation.layout.Column(modifier = Modifier.padding(vertical = 4.dp)) {
+                                    Text(
+                                        text = statusLine,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (entry.isSuccess) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                    )
+                                    Text(
+                                        text = metricsLine,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                androidx.compose.material3.HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
                                 )
                             }
                         }

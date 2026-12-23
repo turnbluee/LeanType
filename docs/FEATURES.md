@@ -1380,9 +1380,9 @@ graph LR
 - Configuration, Enable Text Expander, Expand immediately, Backspace undoes expansion, Show in suggestions, Autocomplete shortcuts, Suggestion only (no auto-expand), Management & Tools, Bulk editor, Online Guide & Syntax Reference
 
 </details>
-<details><summary><b>Settings → AI Integration</b> (21)</summary>
+<details><summary><b>Settings → AI Integration</b> (24)</summary>
 
-- AI Provider, Custom AI Keys, API Token, Model, Translation Model, Voice Model, Cloud AI Max Tokens, Gemini API Key, Gemini Model, Thinking Level, Temperature, Auto-retry transient errors, Performance diagnostics, Last Gemini request stats, API Endpoint, Use max_completion_tokens, Omit temperature, Allow insecure connections
+- AI Provider, Custom AI Keys, API Token, Model, Translation Model, Voice Model, Cloud AI Max Tokens, Gemini API Key, Gemini Model, Test API key & model, Thinking Level, Temperature, Advanced generation settings, Request timeout, Auto-retry transient errors, Performance diagnostics, Diagnostics history (last 20), API Endpoint, Use max_completion_tokens, Omit temperature, Allow insecure connections
 - Offline AI Plugin, Offline Model, Keep model loaded
 
 </details>
@@ -1422,11 +1422,11 @@ graph LR
 
 </details>
 - **Settings → Plugins → Storage & Cache**
-<details><summary><b>Settings → Advanced</b> (22)</summary>
+<details><summary><b>Settings → Advanced</b> (23)</summary>
 
 - Force incognito mode, App Profiles, Background Services, Backup and restore, Enable debug settings, Debug settings
 - **Physical keyboards and experimental**: Physical keyboard layout, Hold physical keys for popup characters, Emoji for physical keyboard, Physical keyboard suggestion shortcuts, Override Emoji version, URL detection
-- Downloading…, Translation source language, Translation target language, Offline AI Plugin, System Instruction, Translate System Instruction, Temperature, Top-P (Nucleus Sampling), Top-K, Min-P
+- Downloading…, Top-K, Top-P, Translation source language, Translation target language, Offline AI Plugin, System Instruction, Translate System Instruction, Temperature, Top-P (Nucleus Sampling), Min-P
 
 </details>
 <details><summary><b>Settings → Advanced → App Profiles</b> (12)</summary>
@@ -1444,10 +1444,10 @@ graph LR
 - Enable debug settings, Debug Mode, Show suggestion infos, Force non-distinct multitouch, Show slide indicator
 
 </details>
-<details><summary><b>Settings → Advanced → Custom AI Keys</b> (5)</summary>
+<details><summary><b>Settings → Advanced → Custom AI Keys</b> (9)</summary>
 
 - Show tags on keyboard
-- Model, Thinking Level, Max Output Tokens, Temperature
+- Model, Thinking Level, Max Output Tokens, Request timeout, Temperature, Sampling (Top-K / Top-P), Top-K, Top-P
 
 </details>
 <details><summary><b>Settings → Updates</b> (4)</summary>
