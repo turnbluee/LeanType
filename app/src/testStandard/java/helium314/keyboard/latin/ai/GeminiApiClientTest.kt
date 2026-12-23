@@ -25,7 +25,7 @@ class GeminiApiClientTest {
         private val handler: (Int, GeminiHttpRequest) -> GeminiHttpResponse
     ) : GeminiHttpTransport {
         val requests = mutableListOf<GeminiHttpRequest>()
-        override suspend fun post(request: GeminiHttpRequest): GeminiHttpResponse {
+        override suspend fun execute(request: GeminiHttpRequest): GeminiHttpResponse {
             requests.add(request)
             return handler(requests.size, request)
         }
@@ -202,14 +202,14 @@ class GeminiApiClientTest {
 
         val err429Transient = GeminiApiClient.mapHttpError(
             429,
-            """{"error":{"message":"Too many requests","details":[{"retryDelay":"2.5s"}]}}"""
+            """{"error":{"status":"RESOURCE_EXHAUSTED","message":"Too many requests","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"2.5s"}]}}"""
         )
         assertEquals(GeminiErrorType.RATE_LIMIT_429, err429Transient.type)
         assertEquals(2500L, err429Transient.retryDelayMs)
 
         val err429Daily = GeminiApiClient.mapHttpError(
             429,
-            """{"error":{"message":"Quota exceeded for GenerateRequestsPerDay"}}"""
+            """{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDayPerProjectPerModel"}]}]}}"""
         )
         assertEquals(GeminiErrorType.DAILY_QUOTA_EXHAUSTED, err429Daily.type)
 
@@ -229,13 +229,13 @@ class GeminiApiClientTest {
         assertTrue(resNoRetry.isFailure)
         assertEquals(1, transportNoRetry.requests.size)
 
-        // Enabled: retries once on 503 using retryDelay, same model
+        // Enabled: retries once on 503 using retryDelay <= 3s, same model
         val delays = mutableListOf<Long>()
         val transportRetry = FakeTransport { attempt, _ ->
             if (attempt == 1) {
                 GeminiHttpResponse(
                     503,
-                    """{"error":{"message":"Overloaded","details":[{"retryDelay":"2s"}]}}"""
+                    """{"error":{"status":"UNAVAILABLE","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"2s"}]}}"""
                 )
             } else {
                 GeminiHttpResponse(
@@ -254,7 +254,10 @@ class GeminiApiClientTest {
 
         // Daily quota or HTTP 400 must NEVER be retried even when autoRetryEnabled = true
         val transportDaily = FakeTransport { _, _ ->
-            GeminiHttpResponse(429, """{"error":{"message":"Quota exceeded per day"}}""")
+            GeminiHttpResponse(
+                429,
+                """{"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerDay"}]}]}}"""
+            )
         }
         val clientDaily = GeminiApiClient(transportDaily, sleeper = { delays.add(it) })
         assertTrue(clientDaily.generateContent("k", "test", baseConfig(autoRetry = true)).isFailure)
@@ -271,7 +274,7 @@ class GeminiApiClientTest {
     @Test
     fun networkErrorsTimeoutAndNoInternetAreHandledCleanly() = runBlocking {
         val timeoutClient = GeminiApiClient(object : GeminiHttpTransport {
-            override suspend fun post(request: GeminiHttpRequest): GeminiHttpResponse {
+            override suspend fun execute(request: GeminiHttpRequest): GeminiHttpResponse {
                 throw SocketTimeoutException("read timed out")
             }
         })
@@ -279,12 +282,85 @@ class GeminiApiClientTest {
         assertEquals(GeminiErrorType.TIMEOUT, timeoutErr.apiError.type)
 
         val offlineClient = GeminiApiClient(object : GeminiHttpTransport {
-            override suspend fun post(request: GeminiHttpRequest): GeminiHttpResponse {
+            override suspend fun execute(request: GeminiHttpRequest): GeminiHttpResponse {
                 throw UnknownHostException("generativelanguage.googleapis.com")
             }
         })
         val offlineErr = offlineClient.generateContent("k", "test", baseConfig()).exceptionOrNull() as GeminiApiException
         assertEquals(GeminiErrorType.NO_INTERNET, offlineErr.apiError.type)
+    }
+
+    @Test
+    fun confidentialTextMarkerNeverLeaksInMalformedJsonOrHttpErrors() = runBlocking {
+        val marker = "CONFIDENTIAL_USER_CHAT_MARKER_88421"
+        val badJsonClient = GeminiApiClient(FakeTransport { _, _ ->
+            GeminiHttpResponse(200, """{"candidates": [{"content": {"parts": [{"text": "$marker""")
+        })
+        val badJsonEx = badJsonClient.generateContent("k", marker, baseConfig()).exceptionOrNull() as GeminiApiException
+        assertEquals(GeminiErrorType.INVALID_JSON, badJsonEx.apiError.type)
+        assertFalse(badJsonEx.apiError.userMessage.contains(marker))
+        assertFalse((badJsonEx.apiError.technicalDetail ?: "").contains(marker))
+        assertFalse((badJsonEx.message ?: "").contains(marker))
+        assertNull(badJsonEx.cause)
+
+        val http400Client = GeminiApiClient(FakeTransport { _, _ ->
+            GeminiHttpResponse(400, """{"error":{"status":"INVALID_ARGUMENT","message":"Rejected input: $marker"}}""")
+        })
+        val http400Ex = http400Client.generateContent("k", marker, baseConfig()).exceptionOrNull() as GeminiApiException
+        assertFalse(http400Ex.apiError.userMessage.contains(marker))
+        assertFalse((http400Ex.apiError.technicalDetail ?: "").contains(marker))
+        assertFalse((http400Ex.message ?: "").contains(marker))
+    }
+
+    @Test
+    fun nonStopAndMissingFinishReasonsPreserveOriginalText() = runBlocking {
+        val nonStopReasons = listOf(
+            "MAX_TOKENS" to GeminiErrorType.MAX_TOKENS_TRUNCATED,
+            "OTHER" to GeminiErrorType.INCOMPLETE_RESPONSE,
+            "LANGUAGE" to GeminiErrorType.INCOMPLETE_RESPONSE,
+            "CONTINUATION" to GeminiErrorType.INCOMPLETE_RESPONSE,
+            "MALFORMED_FUNCTION_CALL" to GeminiErrorType.INCOMPLETE_RESPONSE,
+            "UNEXPECTED_TOOL_CALL" to GeminiErrorType.INCOMPLETE_RESPONSE,
+            "UNKNOWN_FUTURE_REASON" to GeminiErrorType.INCOMPLETE_RESPONSE,
+            "SAFETY" to GeminiErrorType.SAFETY_BLOCKED,
+            "RECITATION" to GeminiErrorType.SAFETY_BLOCKED,
+            "BLOCKLIST" to GeminiErrorType.SAFETY_BLOCKED,
+            "PROHIBITED_CONTENT" to GeminiErrorType.SAFETY_BLOCKED,
+            "SPII" to GeminiErrorType.SAFETY_BLOCKED
+        )
+        for ((reason, expectedType) in nonStopReasons) {
+            val body = """{"candidates":[{"content":{"parts":[{"text":"partial"}]},"finishReason":"$reason"}]}"""
+            val client = GeminiApiClient(FakeTransport { _, _ -> GeminiHttpResponse(200, body) })
+            val res = client.generateContent("k", "orig", baseConfig())
+            assertTrue("Expected failure for $reason", res.isFailure)
+            val ex = res.exceptionOrNull() as GeminiApiException
+            assertEquals("Wrong error type for $reason", expectedType, ex.apiError.type)
+            assertEquals(reason, ex.apiError.finishReason)
+        }
+
+        // Missing finishReason must also fail
+        val missingBody = """{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}"""
+        val missingClient = GeminiApiClient(FakeTransport { _, _ -> GeminiHttpResponse(200, missingBody) })
+        val missingEx = missingClient.generateContent("k", "orig", baseConfig()).exceptionOrNull() as GeminiApiException
+        assertEquals(GeminiErrorType.INCOMPLETE_RESPONSE, missingEx.apiError.type)
+        assertEquals("MISSING", missingEx.apiError.finishReason)
+    }
+
+    @Test
+    fun thoughtOnlyAndNonStringTextPartsNeverReplaceOriginalText() = runBlocking {
+        val thoughtOnlyBody = """
+            {"candidates":[{"content":{"parts":[{"text":"Only internal thought","thought":true}]},"finishReason":"STOP"}]}
+        """.trimIndent()
+        val thoughtClient = GeminiApiClient(FakeTransport { _, _ -> GeminiHttpResponse(200, thoughtOnlyBody) })
+        assertTrue(thoughtClient.generateContent("k", "orig", baseConfig(), showThinking = false).isFailure)
+        assertTrue(thoughtClient.generateContent("k", "orig", baseConfig(), showThinking = true).isFailure)
+
+        val nonStringBody = """
+            {"candidates":[{"content":{"parts":[{"text":12345}]},"finishReason":"STOP"}]}
+        """.trimIndent()
+        val nonStringClient = GeminiApiClient(FakeTransport { _, _ -> GeminiHttpResponse(200, nonStringBody) })
+        val nonStringEx = nonStringClient.generateContent("k", "orig", baseConfig()).exceptionOrNull() as GeminiApiException
+        assertEquals(GeminiErrorType.EMPTY_RESPONSE, nonStringEx.apiError.type)
     }
 
     @Test

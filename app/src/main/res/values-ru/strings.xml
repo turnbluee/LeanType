@@ -1804,4 +1804,27 @@
     <string name="custom_ai_advanced_temperature">Температура</string>
     <string name="custom_ai_advanced_reset">Сбросить на наследование</string>
     <string name="custom_ai_advanced_gemini_only_note">Применяется при активном Google Gemini. При выборе другого провайдера настройки сохраняются, но не передаются.</string>
+
+    <!-- Localized Gemini API error messages -->
+    <string name="gemini_err_bad_request">Некорректный запрос или неподдерживаемый параметр модели Gemini (HTTP 400).</string>
+    <string name="gemini_err_auth">Недействительный API-ключ Gemini или отказано в доступе (HTTP 401/403).</string>
+    <string name="gemini_err_model_not_found">Выбранная модель Gemini не найдена или недоступна (HTTP 404).</string>
+    <string name="gemini_err_quota_rpd">Исчерпана суточная квота Gemini API (HTTP 429).</string>
+    <string name="gemini_err_quota_unavailable">Квота Gemini API недоступна или равна нулю для этой модели (HTTP 429).</string>
+    <string name="gemini_err_quota_rpm">Превышен лимит запросов в минуту (RPM) Gemini API (HTTP 429).</string>
+    <string name="gemini_err_quota_rpm_wait">Превышен лимит запросов в минуту (RPM). Повторите через %1$d с.</string>
+    <string name="gemini_err_quota_tpm">Превышен лимит токенов в минуту (TPM) Gemini API (HTTP 429).</string>
+    <string name="gemini_err_quota_tpm_wait">Превышен лимит токенов в минуту (TPM). Повторите через %1$d с.</string>
+    <string name="gemini_err_quota_generic">Превышен лимит или квота Gemini API (HTTP 429).</string>
+    <string name="gemini_err_quota_generic_wait">Превышен лимит Gemini API. Повторите через %1$d с.</string>
+    <string name="gemini_err_server">Сервер Gemini временно недоступен (HTTP %1$d).</string>
+    <string name="gemini_err_server_wait">Сервер Gemini временно недоступен (HTTP %1$d). Повторите через %2$d с.</string>
+    <string name="gemini_err_timeout">Превышено время ожидания ответа Gemini. Исходный текст сохранён.</string>
+    <string name="gemini_err_no_internet">Нет подключения к интернету или сервер Google Gemini недоступен.</string>
+    <string name="gemini_err_empty_response">Gemini вернул пустой ответ. Исходный текст сохранён.</string>
+    <string name="gemini_err_invalid_json">Gemini вернул повреждённый JSON. Исходный текст сохранён.</string>
+    <string name="gemini_err_safety_blocked">Ответ заблокирован фильтрами безопасности Gemini (%1$s). Исходный текст сохранён.</string>
+    <string name="gemini_err_max_tokens">Ответ обрезан из-за лимита токенов. Исходный текст сохранён.</string>
+    <string name="gemini_err_incomplete_response">Незавершённый ответ Gemini (%1$s). Исходный текст сохранён.</string>
+    <string name="gemini_err_unknown">Ошибка Gemini API (%1$s).</string>
 </resources>

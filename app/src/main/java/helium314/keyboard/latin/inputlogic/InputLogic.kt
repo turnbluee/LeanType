@@ -3511,6 +3511,11 @@ class InputLogic(
                     Log.w(TAG, "Target editor changed during custom AI operation, ignoring result")
                     return@customAsync
                 }
+                if (!shouldAppend && textToProcess.isNotEmpty() && readAiInput(hasSelection) != textToProcess) {
+                    Log.w(TAG, "Text changed during custom AI operation, ignoring result")
+                    KeyboardSwitcher.getInstance().showToast(mLatinIME.getString(R.string.ai_cancelled), true)
+                    return@customAsync
+                }
                 insertCustomAiResult(resultText, shouldAppend, hasSelection)
             },
             onError = { errorMessage ->

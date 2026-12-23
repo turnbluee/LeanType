@@ -4,22 +4,30 @@
  */
 package helium314.keyboard.latin.ai
 
+import android.content.Context
+import helium314.keyboard.latin.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.io.OutputStreamWriter
 import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.UnknownHostException
+import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -29,6 +37,7 @@ enum class GeminiErrorType {
     MODEL_NOT_FOUND_404,
     RATE_LIMIT_429,
     DAILY_QUOTA_EXHAUSTED,
+    QUOTA_UNAVAILABLE,
     SERVER_ERROR_5XX,
     TIMEOUT,
     NO_INTERNET,
@@ -36,26 +45,102 @@ enum class GeminiErrorType {
     INVALID_JSON,
     SAFETY_BLOCKED,
     MAX_TOKENS_TRUNCATED,
+    INCOMPLETE_RESPONSE,
     UNKNOWN
 }
 
+enum class GeminiQuotaCategory {
+    RPM,
+    TPM,
+    RPD,
+    UNAVAILABLE_OR_ZERO,
+    UNSPECIFIED
+}
+
+/**
+ * Structured, privacy-safe Gemini API error.
+ * Never contains user input text, prompts, model outputs, raw HTTP bodies, raw JSONException messages,
+ * arbitrary server messages, or API keys.
+ */
 data class GeminiApiError(
     val type: GeminiErrorType,
     val userMessage: String,
+    /** Safe structured diagnostic code only (e.g. gRPC status or error category), never raw payloads. */
     val technicalDetail: String?,
     val httpStatus: Int? = null,
-    val retryDelayMs: Long? = null
+    val retryDelayMs: Long? = null,
+    val finishReason: String? = null,
+    val blockReason: String? = null,
+    val quotaCategory: GeminiQuotaCategory? = null,
+    val errorCode: String? = null,
+    val attempts: Int = 1
 )
 
-class GeminiApiException(val apiError: GeminiApiError, cause: Throwable? = null) :
-    Exception(apiError.userMessage, cause)
+/**
+ * Exception carrying only privacy-safe [GeminiApiError] metadata (never chains raw JSON/HTTP causes
+ * that could leak user text or model outputs into stack traces or Logcat).
+ */
+class GeminiApiException(val apiError: GeminiApiError) : Exception(apiError.userMessage)
+
+object GeminiErrorFormatter {
+    fun format(context: Context, error: GeminiApiError): String {
+        val waitSec = error.retryDelayMs?.let { ((it + 999L) / 1000L).coerceAtLeast(1L) }
+        return when (error.type) {
+            GeminiErrorType.BAD_REQUEST_400 -> context.getString(R.string.gemini_err_bad_request)
+            GeminiErrorType.AUTH_401_403 -> context.getString(R.string.gemini_err_auth)
+            GeminiErrorType.MODEL_NOT_FOUND_404 -> context.getString(R.string.gemini_err_model_not_found)
+            GeminiErrorType.DAILY_QUOTA_EXHAUSTED -> context.getString(R.string.gemini_err_quota_rpd)
+            GeminiErrorType.QUOTA_UNAVAILABLE -> context.getString(R.string.gemini_err_quota_unavailable)
+            GeminiErrorType.RATE_LIMIT_429 -> when (error.quotaCategory) {
+                GeminiQuotaCategory.RPM -> if (waitSec != null) {
+                    context.getString(R.string.gemini_err_quota_rpm_wait, waitSec)
+                } else {
+                    context.getString(R.string.gemini_err_quota_rpm)
+                }
+                GeminiQuotaCategory.TPM -> if (waitSec != null) {
+                    context.getString(R.string.gemini_err_quota_tpm_wait, waitSec)
+                } else {
+                    context.getString(R.string.gemini_err_quota_tpm)
+                }
+                else -> if (waitSec != null) {
+                    context.getString(R.string.gemini_err_quota_generic_wait, waitSec)
+                } else {
+                    context.getString(R.string.gemini_err_quota_generic)
+                }
+            }
+            GeminiErrorType.SERVER_ERROR_5XX -> if (waitSec != null) {
+                context.getString(R.string.gemini_err_server_wait, error.httpStatus ?: 503, waitSec)
+            } else {
+                context.getString(R.string.gemini_err_server, error.httpStatus ?: 503)
+            }
+            GeminiErrorType.TIMEOUT -> context.getString(R.string.gemini_err_timeout)
+            GeminiErrorType.NO_INTERNET -> context.getString(R.string.gemini_err_no_internet)
+            GeminiErrorType.EMPTY_RESPONSE -> context.getString(R.string.gemini_err_empty_response)
+            GeminiErrorType.INVALID_JSON -> context.getString(R.string.gemini_err_invalid_json)
+            GeminiErrorType.SAFETY_BLOCKED -> context.getString(
+                R.string.gemini_err_safety_blocked,
+                error.blockReason ?: error.finishReason ?: "SAFETY"
+            )
+            GeminiErrorType.MAX_TOKENS_TRUNCATED -> context.getString(R.string.gemini_err_max_tokens)
+            GeminiErrorType.INCOMPLETE_RESPONSE -> context.getString(
+                R.string.gemini_err_incomplete_response,
+                error.finishReason ?: "UNKNOWN"
+            )
+            GeminiErrorType.UNKNOWN -> context.getString(
+                R.string.gemini_err_unknown,
+                error.httpStatus?.toString() ?: "error"
+            )
+        }
+    }
+}
 
 data class GeminiHttpRequest(
+    val method: String = "POST",
     val url: String,
     val apiKey: String,
-    val body: String,
-    val connectTimeoutMs: Int = 15_000,
-    val readTimeoutMs: Int = 45_000
+    val body: String? = null,
+    val connectTimeoutMs: Int = 10_000,
+    val readTimeoutMs: Int = 15_000
 )
 
 data class GeminiHttpResponse(
@@ -65,64 +150,100 @@ data class GeminiHttpResponse(
 )
 
 interface GeminiHttpTransport {
-    suspend fun post(request: GeminiHttpRequest): GeminiHttpResponse
+    suspend fun execute(request: GeminiHttpRequest): GeminiHttpResponse
+
+    suspend fun post(request: GeminiHttpRequest): GeminiHttpResponse =
+        execute(request.copy(method = "POST"))
 }
 
 /**
  * Default transport backed by Android's [HttpURLConnection] (which uses persistent HTTP keep-alive
- * connection pooling) with cooperative coroutine cancellation.
+ * connection pooling) with cooperative coroutine cancellation, guaranteed disconnect on error,
+ * and bounded response reading.
  */
-class UrlConnectionGeminiTransport : GeminiHttpTransport {
-    override suspend fun post(request: GeminiHttpRequest): GeminiHttpResponse = withContext(Dispatchers.IO) {
+class UrlConnectionGeminiTransport(
+    private val maxResponseBytes: Int = DEFAULT_MAX_RESPONSE_BYTES
+) : GeminiHttpTransport {
+
+    override suspend fun execute(request: GeminiHttpRequest): GeminiHttpResponse = withContext(Dispatchers.IO) {
         suspendCancellableCoroutine { continuation ->
             val url = URL(request.url)
             val connection = url.openConnection() as HttpURLConnection
             continuation.invokeOnCancellation {
                 runCatching { connection.disconnect() }
             }
+            var shouldDisconnect = false
             try {
-                connection.requestMethod = "POST"
-                connection.doOutput = true
+                connection.requestMethod = request.method
                 connection.doInput = true
-                connection.connectTimeout = request.connectTimeoutMs
-                connection.readTimeout = request.readTimeoutMs
-                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.doOutput = request.body != null
+                connection.connectTimeout = request.connectTimeoutMs.coerceAtLeast(1_000)
+                connection.readTimeout = request.readTimeoutMs.coerceAtLeast(1_000)
                 connection.setRequestProperty("x-goog-api-key", request.apiKey)
                 connection.setRequestProperty("Connection", "keep-alive")
                 connection.setRequestProperty("User-Agent", "LeanType/1.0")
-
-                OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
-                    writer.write(request.body)
-                    writer.flush()
+                if (request.body != null) {
+                    connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    OutputStreamWriter(connection.outputStream, Charsets.UTF_8).use { writer ->
+                        writer.write(request.body)
+                        writer.flush()
+                    }
                 }
 
                 val statusCode = connection.responseCode
                 val retryAfter = connection.getHeaderField("Retry-After")
                 val stream = if (statusCode in 200..299) connection.inputStream else connection.errorStream
-                val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                val body = stream?.use { readBoundedUtf8(it, maxResponseBytes) }.orEmpty()
 
                 if (continuation.isActive) {
                     continuation.resume(GeminiHttpResponse(statusCode, body, retryAfter))
                 }
             } catch (t: Throwable) {
+                shouldDisconnect = true
                 if (continuation.isActive) {
                     continuation.resumeWithException(t)
                 }
+            } finally {
+                if (shouldDisconnect || !continuation.isActive) {
+                    runCatching { connection.disconnect() }
+                }
             }
         }
+    }
+
+    private fun readBoundedUtf8(stream: InputStream, maxBytes: Int): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = stream.read(buf)
+            if (n <= 0) break
+            val allowed = (maxBytes - total).coerceAtMost(n)
+            if (allowed > 0) {
+                out.write(buf, 0, allowed)
+                total += allowed
+            }
+            if (total >= maxBytes) break
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    companion object {
+        const val DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024 // 2 MiB safety cap
     }
 }
 
 data class GeminiGenerateResult(
     val text: String,
+    val thoughts: String? = null,
     val stats: GeminiRequestStats
 )
 
 /**
  * Direct REST API client for Google Gemini (`v1beta/models/{model}:generateContent`).
- * Supports `thinkingConfig.thinkingLevel`, custom `maxOutputTokens` and `temperature`,
- * strict filtering of internal thought parts, structured error handling, optional safe retry,
- * and non-sensitive diagnostics.
+ * Supports `thinkingConfig.thinkingLevel`, custom `maxOutputTokens` and sampling controls,
+ * strict finishReason == STOP enforcement, privacy-safe structured error handling,
+ * RFC-compliant Retry-After / RetryInfo handling, and total deadline enforcement.
  */
 class GeminiApiClient(
     private val transport: GeminiHttpTransport = UrlConnectionGeminiTransport(),
@@ -139,60 +260,75 @@ class GeminiApiClient(
         val startMs = clockMs()
         val requestJson = buildGenerateContentRequestJson(prompt, config, showThinking)
         val url = buildEndpointUrl(config.model)
-        val httpRequest = GeminiHttpRequest(
-            url = url,
-            apiKey = apiKey,
-            body = requestJson.toString()
-        )
 
         var attempt = 0
         val maxAttempts = if (config.autoRetryEnabled) 2 else 1
 
         while (true) {
             attempt++
+            val httpRequest = GeminiHttpRequest(
+                method = "POST",
+                url = url,
+                apiKey = apiKey,
+                body = requestJson.toString()
+            )
             val response = try {
                 transport.post(httpRequest)
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (e: SocketTimeoutException) {
+            } catch (_: SocketTimeoutException) {
                 val error = GeminiApiError(
                     type = GeminiErrorType.TIMEOUT,
                     userMessage = "Gemini request timed out. Please try again.",
-                    technicalDetail = sanitizeForLog(e.message, apiKey)
+                    technicalDetail = "socket_timeout",
+                    attempts = attempt
                 )
-                if (attempt < maxAttempts && shouldRetry(error)) {
-                    sleeper(computeRetryDelayMs(error))
-                    continue
-                }
-                return Result.failure(GeminiApiException(error, e))
-            } catch (e: UnknownHostException) {
-                val error = GeminiApiError(
-                    type = GeminiErrorType.NO_INTERNET,
-                    userMessage = "No internet connection or unable to reach Google Gemini.",
-                    technicalDetail = sanitizeForLog(e.message, apiKey)
+                // Do not auto-retry after network timeout to avoid potential double-billing.
+                return Result.failure(GeminiApiException(error))
+            } catch (_: UnknownHostException) {
+                return Result.failure(
+                    GeminiApiException(
+                        GeminiApiError(
+                            type = GeminiErrorType.NO_INTERNET,
+                            userMessage = "No internet connection or unable to reach Google Gemini.",
+                            technicalDetail = "unknown_host",
+                            attempts = attempt
+                        )
+                    )
                 )
-                return Result.failure(GeminiApiException(error, e))
-            } catch (e: ConnectException) {
-                val error = GeminiApiError(
-                    type = GeminiErrorType.NO_INTERNET,
-                    userMessage = "Unable to connect to Google Gemini.",
-                    technicalDetail = sanitizeForLog(e.message, apiKey)
+            } catch (_: ConnectException) {
+                return Result.failure(
+                    GeminiApiException(
+                        GeminiApiError(
+                            type = GeminiErrorType.NO_INTERNET,
+                            userMessage = "Unable to connect to Google Gemini.",
+                            technicalDetail = "connect_failed",
+                            attempts = attempt
+                        )
+                    )
                 )
-                return Result.failure(GeminiApiException(error, e))
-            } catch (e: IOException) {
-                val error = GeminiApiError(
-                    type = GeminiErrorType.NO_INTERNET,
-                    userMessage = "Network error while contacting Gemini.",
-                    technicalDetail = sanitizeForLog(e.message, apiKey)
+            } catch (_: IOException) {
+                return Result.failure(
+                    GeminiApiException(
+                        GeminiApiError(
+                            type = GeminiErrorType.NO_INTERNET,
+                            userMessage = "Network error while contacting Gemini.",
+                            technicalDetail = "io_error",
+                            attempts = attempt
+                        )
+                    )
                 )
-                return Result.failure(GeminiApiException(error, e))
-            } catch (t: Throwable) {
-                val error = GeminiApiError(
-                    type = GeminiErrorType.UNKNOWN,
-                    userMessage = "Unexpected Gemini error.",
-                    technicalDetail = sanitizeForLog(t.message, apiKey)
+            } catch (_: Throwable) {
+                return Result.failure(
+                    GeminiApiException(
+                        GeminiApiError(
+                            type = GeminiErrorType.UNKNOWN,
+                            userMessage = "Unexpected Gemini error.",
+                            technicalDetail = "unexpected_transport_error",
+                            attempts = attempt
+                        )
+                    )
                 )
-                return Result.failure(GeminiApiException(error, t))
             }
 
             if (response.statusCode in 200..299) {
@@ -204,7 +340,7 @@ class GeminiApiClient(
                     showThinking = showThinking,
                     durationMs = durationMs,
                     timestampMs = clockMs(),
-                    apiKey = apiKey
+                    attempts = attempt
                 )
             }
 
@@ -212,11 +348,15 @@ class GeminiApiClient(
                 statusCode = response.statusCode,
                 responseBody = response.body,
                 retryAfterHeader = response.retryAfterHeader,
-                apiKey = apiKey
+                nowMs = clockMs(),
+                attempts = attempt
             )
             if (attempt < maxAttempts && shouldRetry(apiError)) {
-                sleeper(computeRetryDelayMs(apiError))
-                continue
+                val retryDelay = computeRetryDelayMs(apiError)
+                if (retryDelay != null) {
+                    sleeper(retryDelay)
+                    continue
+                }
             }
             return Result.failure(GeminiApiException(apiError))
         }
@@ -240,16 +380,17 @@ class GeminiApiClient(
         promptTokens = null,
         outputTokens = null,
         thoughtsTokens = null,
-        finishReason = null,
+        finishReason = error.finishReason,
         errorCategory = error.type.name,
         isSuccess = false
     )
 
     companion object {
         const val DEFAULT_BASE_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta"
-        private const val DEFAULT_RETRY_DELAY_MS = 1_500L
-        private const val MIN_RETRY_DELAY_MS = 500L
-        private const val MAX_RETRY_DELAY_MS = 15_000L
+        private const val DEFAULT_RETRY_DELAY_MS = 1_000L
+        const val MAX_AUTO_RETRY_DELAY_MS = 3_000L
+
+        private val SAFE_ENUM_TOKEN = Regex("^[A-Z][A-Z0-9_]{0,39}$")
 
         private val SAFETY_CATEGORIES = listOf(
             "HARM_CATEGORY_HARASSMENT",
@@ -265,6 +406,19 @@ class GeminiApiClient(
             "PROHIBITED_CONTENT",
             "SPII",
             "IMAGE_SAFETY"
+        )
+
+        private val KNOWN_GRPC_STATUSES = setOf(
+            "INVALID_ARGUMENT",
+            "UNAUTHENTICATED",
+            "PERMISSION_DENIED",
+            "NOT_FOUND",
+            "RESOURCE_EXHAUSTED",
+            "FAILED_PRECONDITION",
+            "ABORTED",
+            "INTERNAL",
+            "UNAVAILABLE",
+            "DEADLINE_EXCEEDED"
         )
 
         fun buildGenerateContentRequestJson(
@@ -336,20 +490,21 @@ class GeminiApiClient(
             showThinking: Boolean,
             durationMs: Long,
             timestampMs: Long,
-            apiKey: String
+            attempts: Int = 1
         ): Result<GeminiGenerateResult> {
             val root = try {
                 JSONObject(responseBody)
-            } catch (e: JSONException) {
+            } catch (_: JSONException) {
+                // Never include JSONException.message because Android's JSONTokener can embed raw payload text.
                 return Result.failure(
                     GeminiApiException(
                         GeminiApiError(
                             type = GeminiErrorType.INVALID_JSON,
                             userMessage = "Invalid JSON response from Gemini API.",
-                            technicalDetail = sanitizeForLog(e.message, apiKey),
-                            httpStatus = httpStatus
-                        ),
-                        e
+                            technicalDetail = "response_json_parse_error",
+                            httpStatus = httpStatus,
+                            attempts = attempts
+                        )
                     )
                 )
             }
@@ -360,15 +515,18 @@ class GeminiApiClient(
             val thoughtsTokens = usage?.optIntOrNull("thoughtsTokenCount")
 
             val promptFeedback = root.optJSONObject("promptFeedback")
-            val blockReason = promptFeedback?.optString("blockReason", "")?.trim().orEmpty()
-            if (blockReason.isNotEmpty() && !blockReason.equals("BLOCK_REASON_UNSPECIFIED", ignoreCase = true)) {
+            val rawBlockReason = promptFeedback?.optStringOrNull("blockReason")
+            val blockReason = sanitizeEnumToken(rawBlockReason)
+            if (blockReason != null && blockReason != "BLOCK_REASON_UNSPECIFIED") {
                 return Result.failure(
                     GeminiApiException(
                         GeminiApiError(
                             type = GeminiErrorType.SAFETY_BLOCKED,
                             userMessage = "Response blocked by Gemini safety filters ($blockReason).",
-                            technicalDetail = "promptFeedback.blockReason=$blockReason",
-                            httpStatus = httpStatus
+                            technicalDetail = "prompt_blocked:$blockReason",
+                            httpStatus = httpStatus,
+                            blockReason = blockReason,
+                            attempts = attempts
                         )
                     )
                 )
@@ -381,8 +539,9 @@ class GeminiApiClient(
                         GeminiApiError(
                             type = GeminiErrorType.EMPTY_RESPONSE,
                             userMessage = "Empty response from Gemini API.",
-                            technicalDetail = "No candidates in response",
-                            httpStatus = httpStatus
+                            technicalDetail = "no_candidates",
+                            httpStatus = httpStatus,
+                            attempts = attempts
                         )
                     )
                 )
@@ -394,36 +553,72 @@ class GeminiApiClient(
                         GeminiApiError(
                             type = GeminiErrorType.INVALID_JSON,
                             userMessage = "Invalid candidate structure in Gemini response.",
-                            technicalDetail = "candidates[0] is not an object",
-                            httpStatus = httpStatus
+                            technicalDetail = "invalid_candidate_0",
+                            httpStatus = httpStatus,
+                            attempts = attempts
                         )
                     )
                 )
 
-            val finishReason = firstCandidate.optString("finishReason", "").trim().ifEmpty { null }
+            val rawFinishReason = firstCandidate.optStringOrNull("finishReason")
+            val finishReason = sanitizeEnumToken(rawFinishReason)
 
-            if (finishReason != null && finishReason.uppercase(Locale.US) in SAFETY_FINISH_REASONS) {
+            if (finishReason == null) {
                 return Result.failure(
                     GeminiApiException(
                         GeminiApiError(
-                            type = GeminiErrorType.SAFETY_BLOCKED,
-                            userMessage = "Response blocked by Gemini safety filters ($finishReason).",
-                            technicalDetail = "finishReason=$finishReason",
-                            httpStatus = httpStatus
+                            type = GeminiErrorType.INCOMPLETE_RESPONSE,
+                            userMessage = "Gemini response did not finish normally (missing finishReason). Original text preserved.",
+                            technicalDetail = "finish_reason_missing",
+                            httpStatus = httpStatus,
+                            finishReason = "MISSING",
+                            attempts = attempts
                         )
                     )
                 )
             }
 
-            // Do not replace original text with an incomplete/truncated output
-            if (finishReason != null && finishReason.equals("MAX_TOKENS", ignoreCase = true)) {
+            if (finishReason in SAFETY_FINISH_REASONS) {
+                return Result.failure(
+                    GeminiApiException(
+                        GeminiApiError(
+                            type = GeminiErrorType.SAFETY_BLOCKED,
+                            userMessage = "Response blocked by Gemini safety filters ($finishReason).",
+                            technicalDetail = "finish_reason:$finishReason",
+                            httpStatus = httpStatus,
+                            finishReason = finishReason,
+                            attempts = attempts
+                        )
+                    )
+                )
+            }
+
+            if (finishReason == "MAX_TOKENS") {
                 return Result.failure(
                     GeminiApiException(
                         GeminiApiError(
                             type = GeminiErrorType.MAX_TOKENS_TRUNCATED,
                             userMessage = "Response truncated (max output tokens reached). Original text preserved.",
-                            technicalDetail = "finishReason=MAX_TOKENS, maxOutputTokens=${config.maxOutputTokens}",
-                            httpStatus = httpStatus
+                            technicalDetail = "finish_reason:MAX_TOKENS",
+                            httpStatus = httpStatus,
+                            finishReason = finishReason,
+                            attempts = attempts
+                        )
+                    )
+                )
+            }
+
+            // Strictly accept only complete STOP responses so partial/incomplete text never overwrites user input.
+            if (finishReason != "STOP") {
+                return Result.failure(
+                    GeminiApiException(
+                        GeminiApiError(
+                            type = GeminiErrorType.INCOMPLETE_RESPONSE,
+                            userMessage = "Gemini response stopped unexpectedly ($finishReason). Original text preserved.",
+                            technicalDetail = "finish_reason:$finishReason",
+                            httpStatus = httpStatus,
+                            finishReason = finishReason,
+                            attempts = attempts
                         )
                     )
                 )
@@ -436,13 +631,11 @@ class GeminiApiClient(
             if (parts != null) {
                 for (i in 0 until parts.length()) {
                     val part = parts.optJSONObject(i) ?: continue
-                    val partText = part.optString("text", "")
+                    val partText = part.optStringOrNull("text") ?: continue
                     if (partText.isEmpty()) continue
                     val isThought = part.optBoolean("thought", false)
                     if (isThought) {
-                        if (showThinking) {
-                            thoughtParts.add(partText)
-                        }
+                        thoughtParts.add(partText)
                     } else {
                         answerParts.add(partText)
                     }
@@ -454,28 +647,27 @@ class GeminiApiClient(
                 answerText = stripStrayThinkingTags(answerText)
             }
 
-            val finalOutput = if (showThinking && thoughtParts.isNotEmpty()) {
-                val thoughts = thoughtParts.joinToString("").trim()
-                if (answerText.isNotEmpty()) {
-                    "$thoughts\n\n$answerText"
-                } else {
-                    thoughts
-                }
-            } else {
-                answerText
-            }
-
-            if (finalOutput.isBlank()) {
+            // Never allow thought-only output to replace original text, even when showThinking == true.
+            if (answerText.isBlank()) {
                 return Result.failure(
                     GeminiApiException(
                         GeminiApiError(
                             type = GeminiErrorType.EMPTY_RESPONSE,
                             userMessage = "Empty response from Gemini API.",
-                            technicalDetail = "finishReason=${finishReason ?: "unknown"}",
-                            httpStatus = httpStatus
+                            technicalDetail = if (thoughtParts.isNotEmpty()) "thought_only_response" else "empty_parts",
+                            httpStatus = httpStatus,
+                            finishReason = finishReason,
+                            attempts = attempts
                         )
                     )
                 )
+            }
+
+            val thoughtsText = thoughtParts.joinToString("").trim().ifEmpty { null }
+            val finalOutput = if (showThinking && thoughtsText != null) {
+                "$thoughtsText\n\n$answerText"
+            } else {
+                answerText
             }
 
             val stats = GeminiRequestStats(
@@ -492,80 +684,143 @@ class GeminiApiClient(
                 isSuccess = true
             )
 
-            return Result.success(GeminiGenerateResult(text = finalOutput, stats = stats))
+            return Result.success(
+                GeminiGenerateResult(
+                    text = finalOutput,
+                    thoughts = thoughtsText,
+                    stats = stats
+                )
+            )
         }
 
         internal fun mapHttpError(
             statusCode: Int,
             responseBody: String,
             retryAfterHeader: String? = null,
-            apiKey: String = ""
+            nowMs: Long = System.currentTimeMillis(),
+            attempts: Int = 1
         ): GeminiApiError {
-            val parsed = parseErrorBodySafely(responseBody)
-            val safeMessage = sanitizeForLog(parsed.message, apiKey)
-            val retryDelayMs = parseRetryAfterHeaderMs(retryAfterHeader) ?: parsed.retryDelayMs
+            val parsed = parseStructuredErrorMetadata(responseBody)
+            val headerDelayMs = parseRetryAfterHeaderMs(retryAfterHeader, nowMs)
+            val retryDelayMs = maxOfNullable(headerDelayMs, parsed.retryDelayMs)
+            val safeDetail = buildString {
+                append("http_").append(statusCode)
+                if (parsed.grpcStatus != null) append(":").append(parsed.grpcStatus)
+                if (parsed.quotaCategory != null) append(":").append(parsed.quotaCategory.name)
+            }
 
             return when (statusCode) {
                 400 -> GeminiApiError(
                     type = GeminiErrorType.BAD_REQUEST_400,
-                    userMessage = buildUserMessage("Invalid request or unsupported Gemini parameter (HTTP 400)", safeMessage),
-                    technicalDetail = safeMessage,
-                    httpStatus = statusCode
+                    userMessage = "Invalid request or unsupported Gemini parameter (HTTP 400).",
+                    technicalDetail = safeDetail,
+                    httpStatus = statusCode,
+                    errorCode = parsed.grpcStatus,
+                    attempts = attempts
                 )
                 401, 403 -> GeminiApiError(
                     type = GeminiErrorType.AUTH_401_403,
-                    userMessage = buildUserMessage("Gemini API key invalid or access denied (HTTP $statusCode)", safeMessage),
-                    technicalDetail = safeMessage,
-                    httpStatus = statusCode
+                    userMessage = "Gemini API key invalid or access denied (HTTP $statusCode).",
+                    technicalDetail = safeDetail,
+                    httpStatus = statusCode,
+                    errorCode = parsed.grpcStatus,
+                    attempts = attempts
                 )
                 404 -> GeminiApiError(
                     type = GeminiErrorType.MODEL_NOT_FOUND_404,
-                    userMessage = buildUserMessage("Gemini model not found or unavailable (HTTP 404)", safeMessage),
-                    technicalDetail = safeMessage,
-                    httpStatus = statusCode
+                    userMessage = "Gemini model not found or unavailable (HTTP 404).",
+                    technicalDetail = safeDetail,
+                    httpStatus = statusCode,
+                    errorCode = parsed.grpcStatus,
+                    attempts = attempts
                 )
                 429 -> {
-                    val dailyExhausted = isDailyQuotaExhausted(parsed.message, responseBody)
-                    if (dailyExhausted) {
-                        GeminiApiError(
+                    val category = parsed.quotaCategory ?: GeminiQuotaCategory.UNSPECIFIED
+                    val waitSuffix = retryDelayMs?.let { " Retry after ${(it + 999L) / 1000L}s." }.orEmpty()
+                    when (category) {
+                        GeminiQuotaCategory.RPD -> GeminiApiError(
                             type = GeminiErrorType.DAILY_QUOTA_EXHAUSTED,
-                            userMessage = buildUserMessage("Daily Gemini API quota exhausted (HTTP 429)", safeMessage),
-                            technicalDetail = safeMessage,
+                            userMessage = "Daily Gemini API quota exhausted (HTTP 429).$waitSuffix",
+                            technicalDetail = safeDetail,
                             httpStatus = statusCode,
-                            retryDelayMs = retryDelayMs
+                            retryDelayMs = retryDelayMs,
+                            quotaCategory = category,
+                            errorCode = parsed.grpcStatus,
+                            attempts = attempts
                         )
-                    } else {
-                        GeminiApiError(
-                            type = GeminiErrorType.RATE_LIMIT_429,
-                            userMessage = buildUserMessage("Gemini rate limit exceeded (HTTP 429)", safeMessage),
-                            technicalDetail = safeMessage,
+                        GeminiQuotaCategory.UNAVAILABLE_OR_ZERO -> GeminiApiError(
+                            type = GeminiErrorType.QUOTA_UNAVAILABLE,
+                            userMessage = "Gemini API quota unavailable or disabled for this model (HTTP 429).",
+                            technicalDetail = safeDetail,
                             httpStatus = statusCode,
-                            retryDelayMs = retryDelayMs
+                            retryDelayMs = retryDelayMs,
+                            quotaCategory = category,
+                            errorCode = parsed.grpcStatus,
+                            attempts = attempts
+                        )
+                        GeminiQuotaCategory.RPM -> GeminiApiError(
+                            type = GeminiErrorType.RATE_LIMIT_429,
+                            userMessage = "Gemini requests-per-minute limit reached (HTTP 429).$waitSuffix",
+                            technicalDetail = safeDetail,
+                            httpStatus = statusCode,
+                            retryDelayMs = retryDelayMs,
+                            quotaCategory = category,
+                            errorCode = parsed.grpcStatus,
+                            attempts = attempts
+                        )
+                        GeminiQuotaCategory.TPM -> GeminiApiError(
+                            type = GeminiErrorType.RATE_LIMIT_429,
+                            userMessage = "Gemini tokens-per-minute limit reached (HTTP 429).$waitSuffix",
+                            technicalDetail = safeDetail,
+                            httpStatus = statusCode,
+                            retryDelayMs = retryDelayMs,
+                            quotaCategory = category,
+                            errorCode = parsed.grpcStatus,
+                            attempts = attempts
+                        )
+                        GeminiQuotaCategory.UNSPECIFIED -> GeminiApiError(
+                            type = GeminiErrorType.RATE_LIMIT_429,
+                            userMessage = "Gemini API rate or quota limit exceeded (HTTP 429).$waitSuffix",
+                            technicalDetail = safeDetail,
+                            httpStatus = statusCode,
+                            retryDelayMs = retryDelayMs,
+                            quotaCategory = category,
+                            errorCode = parsed.grpcStatus,
+                            attempts = attempts
                         )
                     }
                 }
-                500, 502, 503, 504 -> GeminiApiError(
-                    type = GeminiErrorType.SERVER_ERROR_5XX,
-                    userMessage = buildUserMessage("Gemini server temporarily unavailable (HTTP $statusCode)", safeMessage),
-                    technicalDetail = safeMessage,
-                    httpStatus = statusCode,
-                    retryDelayMs = retryDelayMs
-                )
+                in 500..599 -> {
+                    val waitSuffix = retryDelayMs?.let { " Retry after ${(it + 999L) / 1000L}s." }.orEmpty()
+                    GeminiApiError(
+                        type = GeminiErrorType.SERVER_ERROR_5XX,
+                        userMessage = "Gemini server temporarily unavailable (HTTP $statusCode).$waitSuffix",
+                        technicalDetail = safeDetail,
+                        httpStatus = statusCode,
+                        retryDelayMs = retryDelayMs,
+                        errorCode = parsed.grpcStatus,
+                        attempts = attempts
+                    )
+                }
                 else -> GeminiApiError(
                     type = GeminiErrorType.UNKNOWN,
-                    userMessage = buildUserMessage("Gemini API error (HTTP $statusCode)", safeMessage),
-                    technicalDetail = safeMessage,
+                    userMessage = "Gemini API error (HTTP $statusCode).",
+                    technicalDetail = safeDetail,
                     httpStatus = statusCode,
-                    retryDelayMs = retryDelayMs
+                    retryDelayMs = retryDelayMs,
+                    errorCode = parsed.grpcStatus,
+                    attempts = attempts
                 )
             }
         }
 
         internal fun shouldRetry(error: GeminiApiError): Boolean = when (error.type) {
-            GeminiErrorType.SERVER_ERROR_5XX,
-            GeminiErrorType.RATE_LIMIT_429,
-            GeminiErrorType.TIMEOUT -> true
+            GeminiErrorType.SERVER_ERROR_5XX -> error.httpStatus in setOf(500, 502, 503, 504)
+            GeminiErrorType.RATE_LIMIT_429 -> error.quotaCategory != GeminiQuotaCategory.RPD &&
+                error.quotaCategory != GeminiQuotaCategory.UNAVAILABLE_OR_ZERO
             GeminiErrorType.DAILY_QUOTA_EXHAUSTED,
+            GeminiErrorType.QUOTA_UNAVAILABLE,
+            GeminiErrorType.TIMEOUT,
             GeminiErrorType.BAD_REQUEST_400,
             GeminiErrorType.AUTH_401_403,
             GeminiErrorType.MODEL_NOT_FOUND_404,
@@ -574,11 +829,20 @@ class GeminiApiClient(
             GeminiErrorType.INVALID_JSON,
             GeminiErrorType.SAFETY_BLOCKED,
             GeminiErrorType.MAX_TOKENS_TRUNCATED,
+            GeminiErrorType.INCOMPLETE_RESPONSE,
             GeminiErrorType.UNKNOWN -> false
         }
 
-        internal fun computeRetryDelayMs(error: GeminiApiError): Long =
-            (error.retryDelayMs ?: DEFAULT_RETRY_DELAY_MS).coerceIn(MIN_RETRY_DELAY_MS, MAX_RETRY_DELAY_MS)
+        /**
+         * Returns the exact delay to sleep before retrying, or null when auto-retry must be skipped
+         * because the server requested waiting longer than [MAX_AUTO_RETRY_DELAY_MS] (3 seconds).
+         * Never retries earlier than the server's required delay.
+         */
+        internal fun computeRetryDelayMs(error: GeminiApiError): Long? {
+            val serverDelay = error.retryDelayMs ?: return DEFAULT_RETRY_DELAY_MS
+            if (serverDelay > MAX_AUTO_RETRY_DELAY_MS) return null
+            return serverDelay.coerceAtLeast(0L)
+        }
 
         internal fun sanitizeForLog(text: String?, apiKey: String): String? {
             if (text.isNullOrBlank()) return null
@@ -588,70 +852,163 @@ class GeminiApiClient(
             }
             cleaned = cleaned.replace(Regex("AIza[0-9A-Za-z\\-_]{20,}"), "[REDACTED]")
             cleaned = cleaned.replace(Regex("([?&]key=)[^&\\s]+", RegexOption.IGNORE_CASE), "$1[REDACTED]")
-            return cleaned.take(300)
+            return cleaned.take(120)
         }
 
-        private data class ParsedErrorBody(val message: String?, val retryDelayMs: Long?)
+        internal fun sanitizeEnumToken(raw: String?): String? {
+            val upper = raw?.trim()?.uppercase(Locale.US) ?: return null
+            return upper.takeIf { SAFE_ENUM_TOKEN.matches(it) }
+        }
 
-        private fun parseErrorBodySafely(body: String): ParsedErrorBody {
-            if (body.isBlank()) return ParsedErrorBody(null, null)
+        private data class StructuredErrorMetadata(
+            val grpcStatus: String?,
+            val retryDelayMs: Long?,
+            val quotaCategory: GeminiQuotaCategory?
+        )
+
+        private fun parseStructuredErrorMetadata(body: String): StructuredErrorMetadata {
+            if (body.isBlank()) return StructuredErrorMetadata(null, null, null)
             return try {
                 val root = JSONObject(body)
-                val errObj = root.optJSONObject("error")
-                val message = errObj?.optString("message", "")?.trim()?.ifEmpty { null }
-                    ?: root.optString("message", "").trim().ifEmpty { null }
+                val errObj = root.optJSONObject("error") ?: return StructuredErrorMetadata(null, null, null)
+                val rawStatus = errObj.optStringOrNull("status")?.uppercase(Locale.US)
+                val grpcStatus = rawStatus?.takeIf { it in KNOWN_GRPC_STATUSES }
 
-                var retryDelayMs: Long? = null
-                val details = errObj?.optJSONArray("details")
+                var maxRetryDelayMs: Long? = null
+                var quotaCategory: GeminiQuotaCategory? = null
+
+                val details = errObj.optJSONArray("details")
                 if (details != null) {
                     for (i in 0 until details.length()) {
                         val item = details.optJSONObject(i) ?: continue
-                        val delayStr = item.optString("retryDelay", "").trim()
-                        if (delayStr.isNotEmpty()) {
-                            retryDelayMs = parseProtoDurationMs(delayStr)
-                            if (retryDelayMs != null) break
+                        val type = item.optStringOrNull("@type").orEmpty()
+
+                        if (type.endsWith("google.rpc.RetryInfo")) {
+                            val delayMs = parseProtoDurationMs(item.optStringOrNull("retryDelay"))
+                            maxRetryDelayMs = maxOfNullable(maxRetryDelayMs, delayMs)
+                        } else if (type.endsWith("google.rpc.QuotaFailure")) {
+                            val detected = classifyQuotaFailure(item)
+                            quotaCategory = mergeQuotaCategory(quotaCategory, detected)
                         }
                     }
                 }
-                ParsedErrorBody(message, retryDelayMs)
+
+                // Only if no structured QuotaFailure was present, inspect safe structural quota tokens in error.message
+                // without ever storing or re-emitting error.message and without relying on the word "billing".
+                if (quotaCategory == null) {
+                    val msg = errObj.optStringOrNull("message")
+                    quotaCategory = classifyFromFallbackMessage(msg)
+                }
+
+                StructuredErrorMetadata(grpcStatus, maxRetryDelayMs, quotaCategory)
             } catch (_: Throwable) {
-                // Non-JSON error body (e.g., proxy HTML page): never crash
-                val singleLine = body.replace(Regex("\\s+"), " ").trim().take(200)
-                ParsedErrorBody(singleLine.ifEmpty { null }, null)
+                StructuredErrorMetadata(null, null, null)
             }
         }
 
-        internal fun parseRetryAfterHeaderMs(header: String?): Long? {
+        private fun classifyQuotaFailure(quotaFailureObj: JSONObject): GeminiQuotaCategory? {
+            val violations = quotaFailureObj.optJSONArray("violations") ?: return null
+            var result: GeminiQuotaCategory? = null
+            for (i in 0 until violations.length()) {
+                val v = violations.optJSONObject(i) ?: continue
+                val quotaId = v.optStringOrNull("quotaId").orEmpty().lowercase(Locale.US)
+                val quotaMetric = v.optStringOrNull("quotaMetric").orEmpty().lowercase(Locale.US)
+                val description = v.optStringOrNull("description").orEmpty().lowercase(Locale.US)
+                val quotaValue = v.optStringOrNull("quotaValue")?.trim()
+                val dims = v.optJSONObject("quotaDimensions")
+                val dimsText = dims?.toString()?.lowercase(Locale.US).orEmpty()
+                val combined = "$quotaId $quotaMetric $description $dimsText"
+
+                val category = when {
+                    quotaValue == "0" || combined.contains("limit: 0") || combined.contains("limit=0") ->
+                        GeminiQuotaCategory.UNAVAILABLE_OR_ZERO
+                    combined.contains("perday") || combined.contains("per_day") || combined.contains("per day") ||
+                        combined.contains("requestsperday") || combined.contains("rpd") ->
+                        GeminiQuotaCategory.RPD
+                    (combined.contains("token") && (combined.contains("perminute") || combined.contains("per_minute") || combined.contains("per minute"))) ||
+                        combined.contains("tokensperminute") || combined.contains("tpm") ->
+                        GeminiQuotaCategory.TPM
+                    combined.contains("perminute") || combined.contains("per_minute") || combined.contains("per minute") ||
+                        combined.contains("requestsperminute") || combined.contains("rpm") ->
+                        GeminiQuotaCategory.RPM
+                    else -> GeminiQuotaCategory.UNSPECIFIED
+                }
+                result = mergeQuotaCategory(result, category)
+            }
+            return result
+        }
+
+        private fun classifyFromFallbackMessage(message: String?): GeminiQuotaCategory? {
+            if (message.isNullOrBlank()) return null
+            val lower = message.lowercase(Locale.US)
+            return when {
+                lower.contains("generate_requests_per_model_per_day") ||
+                    lower.contains("generaterequestsperday") ||
+                    lower.contains("requests per day") -> GeminiQuotaCategory.RPD
+                lower.contains("tokens per minute") || lower.contains("input_token_count") ||
+                    lower.contains("tokensperminute") -> GeminiQuotaCategory.TPM
+                lower.contains("requests per minute") || lower.contains("requestsperminute") ->
+                    GeminiQuotaCategory.RPM
+                else -> null
+            }
+        }
+
+        private fun mergeQuotaCategory(a: GeminiQuotaCategory?, b: GeminiQuotaCategory?): GeminiQuotaCategory? {
+            if (a == null) return b
+            if (b == null) return a
+            // Priority: RPD / UNAVAILABLE_OR_ZERO > TPM / RPM > UNSPECIFIED
+            fun rank(c: GeminiQuotaCategory) = when (c) {
+                GeminiQuotaCategory.RPD -> 4
+                GeminiQuotaCategory.UNAVAILABLE_OR_ZERO -> 3
+                GeminiQuotaCategory.TPM -> 2
+                GeminiQuotaCategory.RPM -> 2
+                GeminiQuotaCategory.UNSPECIFIED -> 1
+            }
+            return if (rank(b) > rank(a)) b else a
+        }
+
+        internal fun parseRetryAfterHeaderMs(header: String?, nowMs: Long = System.currentTimeMillis()): Long? {
             val trimmed = header?.trim() ?: return null
             if (trimmed.isEmpty()) return null
-            val seconds = trimmed.toDoubleOrNull() ?: return null
-            if (seconds < 0) return null
-            return (seconds * 1000.0).toLong()
+            // 1. Delta-seconds format (e.g. "45" or "2.5")
+            trimmed.toDoubleOrNull()?.let { seconds ->
+                if (seconds >= 0.0 && !seconds.isNaN() && !seconds.isInfinite()) {
+                    return (seconds * 1000.0).toLong()
+                }
+                return null
+            }
+            // 2. HTTP-date format (RFC 9110 IMF-fixdate / RFC 850 / asctime)
+            val patterns = listOf(
+                "EEE, dd MMM yyyy HH:mm:ss zzz",
+                "EEEE, dd-MMM-yy HH:mm:ss zzz",
+                "EEE MMM d HH:mm:ss yyyy"
+            )
+            for (pattern in patterns) {
+                val parsed = runCatching {
+                    val sdf = SimpleDateFormat(pattern, Locale.US)
+                    sdf.timeZone = TimeZone.getTimeZone("GMT")
+                    sdf.isLenient = false
+                    sdf.parse(trimmed)?.time
+                }.getOrNull()
+                if (parsed != null) {
+                    return (parsed - nowMs).coerceAtLeast(0L)
+                }
+            }
+            return null
         }
 
         internal fun parseProtoDurationMs(duration: String?): Long? {
             val trimmed = duration?.trim() ?: return null
             if (!trimmed.endsWith("s")) return null
             val seconds = trimmed.removeSuffix("s").toDoubleOrNull() ?: return null
-            if (seconds < 0) return null
+            if (seconds < 0.0 || seconds.isNaN() || seconds.isInfinite()) return null
             return (seconds * 1000.0).toLong()
         }
 
-        private fun isDailyQuotaExhausted(message: String?, rawBody: String): Boolean {
-            val combined = "${message.orEmpty()} $rawBody".lowercase(Locale.US)
-            return combined.contains("perday") ||
-                combined.contains("per_day") ||
-                combined.contains("per day") ||
-                combined.contains("daily") ||
-                combined.contains("quota_limit_value\": \"0\"") ||
-                combined.contains("limit: 0") ||
-                combined.contains("billing")
-        }
-
-        private fun buildUserMessage(prefix: String, detail: String?): String {
-            if (detail.isNullOrBlank()) return prefix
-            val compactDetail = detail.take(140)
-            return "$prefix: $compactDetail"
+        private fun maxOfNullable(a: Long?, b: Long?): Long? = when {
+            a == null -> b
+            b == null -> a
+            else -> maxOf(a, b)
         }
 
         private fun stripStrayThinkingTags(text: String): String = text
@@ -661,6 +1018,9 @@ class GeminiApiClient(
             .trim()
 
         private fun JSONObject.optIntOrNull(key: String): Int? =
-            if (has(key) && !isNull(key)) optInt(key) else null
+            if (has(key) && !isNull(key)) (opt(key) as? Number)?.toInt() else null
+
+        private fun JSONObject.optStringOrNull(key: String): String? =
+            if (has(key) && !isNull(key)) opt(key) as? String else null
     }
 }

@@ -12,11 +12,13 @@ import helium314.keyboard.latin.R
 import helium314.keyboard.latin.RichInputConnection
 import helium314.keyboard.latin.RichInputMethodManager
 import helium314.keyboard.settings.SettingsWithoutKey
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Helper class to handle proofreading async operations from Java code.
@@ -26,12 +28,15 @@ object ProofreadHelper {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     
-    // Track current operation for cancellation
+    // Track current operation for cancellation and stale-callback prevention
+    @Volatile
     private var currentJob: Job? = null
+    private val operationSeq = AtomicLong(0L)
+    private val activeOperationId = AtomicLong(0L)
     
     // Check if an operation is in progress
     val isOperationInProgress: Boolean
-        get() = currentJob?.isActive == true
+        get() = activeOperationId.get() != 0L && currentJob?.isActive == true
     
     // Store original text for potential undo
     var lastOriginalText: String? = null
@@ -45,15 +50,19 @@ object ProofreadHelper {
     }
 
     /**
-     * Cancel the current proofreading/translation operation if one is in progress.
+     * Cancel the current proofreading/translation operation if one is in progress,
+     * immediately invalidating any pending main-thread callbacks.
      */
     fun cancelCurrentOperation() {
-        if (currentJob?.isActive == true) {
-            currentJob?.cancel()
-            currentJob = null
+        val hadActive = activeOperationId.getAndSet(0L) != 0L
+        val job = currentJob
+        currentJob = null
+        if (job?.isActive == true) {
+            job.cancel()
+        }
+        if (hadActive || job != null) {
             mainHandler.post {
                 KeyboardSwitcher.getInstance().hideLoadingAnimation()
-                // Toast removed as visual feedback (stopping animation) is sufficient
             }
         }
     }
@@ -141,16 +150,33 @@ object ProofreadHelper {
         // Store original text for undo
         lastOriginalText = text
 
+        // Invalidate any previous in-flight or queued callback before launching
+        val opId = operationSeq.incrementAndGet()
+        activeOperationId.set(opId)
+        currentJob?.cancel()
+
         // Show loading animation on suggestion strip
         mainHandler.post {
-            KeyboardSwitcher.getInstance().showLoadingAnimation(loadingKey)
+            if (activeOperationId.get() == opId) {
+                KeyboardSwitcher.getInstance().showLoadingAnimation(loadingKey)
+            }
         }
 
         // Launch coroutine for API call and track it for cancellation
         currentJob = scope.launch {
-            val result = apiCall(service)
+            val result = try {
+                apiCall(service)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
 
             mainHandler.post {
+                if (!activeOperationId.compareAndSet(opId, 0L)) {
+                    // Operation was cancelled or superseded; drop stale callback completely.
+                    return@post
+                }
                 currentJob = null
                 // Hide loading animation
                 KeyboardSwitcher.getInstance().hideLoadingAnimation()
@@ -160,9 +186,10 @@ object ProofreadHelper {
                         onSuccess(resultText)
                     },
                     onFailure = { error ->
-                        onError(error.message ?: "Unknown error")
+                        val msg = error.message ?: "Unknown error"
+                        onError(msg)
                         KeyboardSwitcher.getInstance().showToast(
-                            context.getString(errorResId, error.message ?: "Unknown error"),
+                            context.getString(errorResId, msg),
                             false
                         )
                     }

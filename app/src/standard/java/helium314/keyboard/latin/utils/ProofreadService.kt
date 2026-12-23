@@ -25,6 +25,7 @@ import helium314.keyboard.latin.RichInputMethodManager
 import helium314.keyboard.latin.ai.GeminiApiClient
 import helium314.keyboard.latin.ai.GeminiApiException
 import helium314.keyboard.latin.ai.GeminiDiagnosticsStore
+import helium314.keyboard.latin.ai.GeminiErrorFormatter
 import helium314.keyboard.latin.ai.GeminiSettingsStore
 import helium314.keyboard.latin.ai.GeminiThinkingLevel
 import helium314.keyboard.latin.ai.ResolvedGeminiConfig
@@ -395,10 +396,17 @@ class ProofreadService(private val context: Context) {
         result.fold(
             onSuccess = { Result.success(context.getString(R.string.gemini_api_key_valid)) },
             onFailure = { error ->
-                val detail = if (error is GeminiApiException) error.apiError.userMessage
-                else GeminiApiClient.sanitizeForLog(error.message, apiKey) ?: "Unknown error"
-                Log.e("ProofreadService", "API key test failed: $detail")
-                Result.failure(ProofreadException(detail))
+                val userMsg = if (error is GeminiApiException) {
+                    Log.e(
+                        "ProofreadService",
+                        "API key test failed [${error.apiError.type}] http=${error.apiError.httpStatus} detail=${error.apiError.technicalDetail}"
+                    )
+                    GeminiErrorFormatter.format(context, error.apiError)
+                } else {
+                    Log.e("ProofreadService", "API key test failed [${error.javaClass.simpleName}]")
+                    context.getString(R.string.gemini_err_unknown, "error")
+                }
+                Result.failure(ProofreadException(userMsg))
             }
         )
     }
@@ -516,22 +524,20 @@ class ProofreadService(private val context: Context) {
                         }
                         Log.e(
                             "ProofreadService",
-                            "Gemini request failed [${error.apiError.type}] http=${error.apiError.httpStatus}: ${error.apiError.technicalDetail ?: error.apiError.userMessage}"
+                            "Gemini request failed [${error.apiError.type}] http=${error.apiError.httpStatus} finish=${error.apiError.finishReason} quota=${error.apiError.quotaCategory} detail=${error.apiError.technicalDetail}"
                         )
-                        Result.failure(ProofreadException(error.apiError.userMessage))
+                        Result.failure(ProofreadException(GeminiErrorFormatter.format(context, error.apiError)))
                     } else {
-                        val safeMsg = GeminiApiClient.sanitizeForLog(error.message, apiKey) ?: "Unknown error"
-                        Log.e("ProofreadService", "Gemini proofreading failed: $safeMsg")
-                        Result.failure(ProofreadException("Proofreading failed: $safeMsg"))
+                        Log.e("ProofreadService", "Gemini proofreading failed [${error.javaClass.simpleName}]")
+                        Result.failure(ProofreadException(context.getString(R.string.gemini_err_unknown, "error")))
                     }
                 }
             )
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
-            val safeMsg = GeminiApiClient.sanitizeForLog(e.message, apiKey) ?: "Unknown error"
-            Log.e("ProofreadService", "Gemini proofreading failed: $safeMsg")
-            Result.failure(ProofreadException("Proofreading failed: $safeMsg"))
+            Log.e("ProofreadService", "Gemini proofreading failed [${e.javaClass.simpleName}]")
+            Result.failure(ProofreadException(context.getString(R.string.gemini_err_unknown, "error")))
         }
     }
 

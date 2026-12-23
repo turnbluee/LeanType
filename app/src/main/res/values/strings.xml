@@ -2549,4 +2549,27 @@ New dictionary:
     <string name="custom_ai_advanced_temperature">Temperature</string>
     <string name="custom_ai_advanced_reset">Reset to inherit all</string>
     <string name="custom_ai_advanced_gemini_only_note">Applies when Google Gemini is active. Settings are preserved when another provider is selected.</string>
+
+    <!-- Localized Gemini API error messages -->
+    <string name="gemini_err_bad_request">Invalid Gemini request or unsupported model parameter (HTTP 400).</string>
+    <string name="gemini_err_auth">Gemini API key is invalid or access is denied (HTTP 401/403).</string>
+    <string name="gemini_err_model_not_found">Selected Gemini model was not found or is unavailable (HTTP 404).</string>
+    <string name="gemini_err_quota_rpd">Daily Gemini API quota exhausted (HTTP 429).</string>
+    <string name="gemini_err_quota_unavailable">Gemini API quota is unavailable or zero for this model (HTTP 429).</string>
+    <string name="gemini_err_quota_rpm">Gemini requests-per-minute limit reached (HTTP 429).</string>
+    <string name="gemini_err_quota_rpm_wait">Gemini requests-per-minute limit reached. Try again in %1$d s.</string>
+    <string name="gemini_err_quota_tpm">Gemini tokens-per-minute limit reached (HTTP 429).</string>
+    <string name="gemini_err_quota_tpm_wait">Gemini tokens-per-minute limit reached. Try again in %1$d s.</string>
+    <string name="gemini_err_quota_generic">Gemini API rate or quota limit exceeded (HTTP 429).</string>
+    <string name="gemini_err_quota_generic_wait">Gemini API rate limit exceeded. Try again in %1$d s.</string>
+    <string name="gemini_err_server">Gemini server temporarily unavailable (HTTP %1$d).</string>
+    <string name="gemini_err_server_wait">Gemini server temporarily unavailable (HTTP %1$d). Try again in %2$d s.</string>
+    <string name="gemini_err_timeout">Gemini request timed out. Original text preserved.</string>
+    <string name="gemini_err_no_internet">No internet connection or unable to reach Google Gemini.</string>
+    <string name="gemini_err_empty_response">Gemini returned an empty response. Original text preserved.</string>
+    <string name="gemini_err_invalid_json">Gemini returned a malformed response. Original text preserved.</string>
+    <string name="gemini_err_safety_blocked">Response blocked by Gemini safety filters (%1$s). Original text preserved.</string>
+    <string name="gemini_err_max_tokens">Response truncated (token limit reached). Original text preserved.</string>
+    <string name="gemini_err_incomplete_response">Incomplete Gemini response (%1$s). Original text preserved.</string>
+    <string name="gemini_err_unknown">Gemini API error (%1$s).</string>
 </resources>
