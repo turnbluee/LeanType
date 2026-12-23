@@ -72,6 +72,7 @@ jobs:
           --tests helium314.keyboard.latin.ai.GeminiDiagnosticsTest
           --tests helium314.keyboard.latin.ai.GeminiApiClientTest
           --tests helium314.keyboard.latin.diagnostics.ImeDiagnosticsTest
+          --tests helium314.keyboard.latin.WebEditorInputFixesTest
           --tests helium314.keyboard.latin.InputLogicTest
           --tests helium314.keyboard.latin.utils.ProofreadPunctuationTest
           --tests helium314.keyboard.settings.SettingsContainerTest

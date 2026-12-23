@@ -55,7 +55,7 @@ import kotlin.test.assertTrue
  * Controllable FakeInputConnection for testing all 8 editor scenarios from Section 13
  * plus strict zero-behavior-alteration equivalence between Diagnostics OFF and Passive mode.
  */
-class ControllableFakeInputConnection : InputConnection {
+open class ControllableFakeInputConnection : InputConnection {
     var text: String = ""
     var selectionStart: Int = 0
     var selectionEnd: Int = 0
