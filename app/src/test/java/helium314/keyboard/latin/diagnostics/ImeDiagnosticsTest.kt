@@ -351,7 +351,7 @@ class ImeDiagnosticsTest {
         latinIME.mInputLogic.onStartBatchInput(sv, latinIME.keyboardSwitcher, latinIME.mHandler)
         val info = SuggestedWordInfo(
             word, "", SuggestedWordInfo.MAX_SCORE, SuggestedWordInfo.KIND_TYPED,
-            Dictionary.DICTIONARY_USER_TYPED, SuggestedWordInfo.NOT_A_INDEX, SuggestedWordInfo.NOT_A_CONFIDENCE
+            Dictionary.DICTIONARY_USER_TYPED, SuggestedWordInfo.NOT_AN_INDEX, SuggestedWordInfo.NOT_A_CONFIDENCE
         )
         val sw = SuggestedWords(
             ArrayList(listOf(info)), null, info, false, false, false,
