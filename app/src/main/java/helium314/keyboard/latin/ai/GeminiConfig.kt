@@ -22,7 +22,8 @@ enum class GeminiThinkingLevel(val prefValue: String, val apiValue: String?) {
     MINIMAL("minimal", "MINIMAL"),
     LOW("low", "LOW"),
     MEDIUM("medium", "MEDIUM"),
-    HIGH("high", "HIGH");
+    HIGH("high", "HIGH"),
+    XHIGH("xhigh", "XHIGH");
 
     companion object {
         fun fromPrefValue(value: String?): GeminiThinkingLevel? =
@@ -33,7 +34,7 @@ enum class GeminiThinkingLevel(val prefValue: String, val apiValue: String?) {
 /**
  * Per-custom-key thinking level setting.
  * Explicitly distinguishes [INHERIT] (use global keyboard setting) from [DEFAULT]
- * (omit `thinkingConfig` even when the global setting is Minimal/Low/Medium/High).
+ * (omit `thinkingConfig` even when the global setting is Minimal/Low/Medium/High/XHigh).
  */
 enum class CustomThinkingLevelSetting(val prefValue: String) {
     INHERIT("inherit"),
@@ -41,7 +42,8 @@ enum class CustomThinkingLevelSetting(val prefValue: String) {
     MINIMAL("minimal"),
     LOW("low"),
     MEDIUM("medium"),
-    HIGH("high");
+    HIGH("high"),
+    XHIGH("xhigh");
 
     fun toThinkingLevelOrNull(): GeminiThinkingLevel? = when (this) {
         INHERIT -> null
@@ -50,6 +52,7 @@ enum class CustomThinkingLevelSetting(val prefValue: String) {
         LOW -> GeminiThinkingLevel.LOW
         MEDIUM -> GeminiThinkingLevel.MEDIUM
         HIGH -> GeminiThinkingLevel.HIGH
+        XHIGH -> GeminiThinkingLevel.XHIGH
     }
 
     companion object {
@@ -70,9 +73,16 @@ enum class ThinkingSupportMode {
 data class GeminiModelCapabilities(
     val thinkingMode: ThinkingSupportMode,
     val supportedThinkingLevels: List<GeminiThinkingLevel>,
+    /** Whether `temperature`, `topK`, and `topP` are supported by this model. */
     val supportsTemperature: Boolean = true,
+    val supportsTopK: Boolean = supportsTemperature,
+    val supportsTopP: Boolean = supportsTemperature,
     val minTemperature: Float = 0.0f,
     val maxTemperature: Float = 2.0f,
+    val minTopK: Int = 1,
+    val maxTopK: Int = 100,
+    val minTopP: Float = 0.0f,
+    val maxTopP: Float = 1.0f,
     val defaultFreshThinkingLevel: GeminiThinkingLevel = GeminiThinkingLevel.DEFAULT
 ) {
     fun supportsThinkingLevel(level: GeminiThinkingLevel): Boolean =
@@ -80,14 +90,29 @@ data class GeminiModelCapabilities(
             (thinkingMode == ThinkingSupportMode.THINKING_LEVEL && level in supportedThinkingLevels)
 
     companion object {
-        private val ALL_LEVELS = listOf(
+        private val LEVELS_MINIMAL_TO_XHIGH = listOf(
+            GeminiThinkingLevel.DEFAULT,
+            GeminiThinkingLevel.MINIMAL,
+            GeminiThinkingLevel.LOW,
+            GeminiThinkingLevel.MEDIUM,
+            GeminiThinkingLevel.HIGH,
+            GeminiThinkingLevel.XHIGH
+        )
+        private val LEVELS_LOW_TO_XHIGH = listOf(
+            GeminiThinkingLevel.DEFAULT,
+            GeminiThinkingLevel.LOW,
+            GeminiThinkingLevel.MEDIUM,
+            GeminiThinkingLevel.HIGH,
+            GeminiThinkingLevel.XHIGH
+        )
+        private val LEVELS_MINIMAL_TO_HIGH = listOf(
             GeminiThinkingLevel.DEFAULT,
             GeminiThinkingLevel.MINIMAL,
             GeminiThinkingLevel.LOW,
             GeminiThinkingLevel.MEDIUM,
             GeminiThinkingLevel.HIGH
         )
-        private val LEVELS_WITHOUT_MINIMAL = listOf(
+        private val LEVELS_LOW_TO_HIGH = listOf(
             GeminiThinkingLevel.DEFAULT,
             GeminiThinkingLevel.LOW,
             GeminiThinkingLevel.MEDIUM,
@@ -95,29 +120,128 @@ data class GeminiModelCapabilities(
         )
         private val DEFAULT_ONLY = listOf(GeminiThinkingLevel.DEFAULT)
 
+        private fun matchesModelFamily(normalized: String, exactPrefix: String): Boolean =
+            normalized == exactPrefix || normalized.startsWith("$exactPrefix-")
+
         /**
-         * Determines safe API parameter capabilities for a Gemini model identifier.
-         * Unknown or legacy models safely default to [ThinkingSupportMode.NONE] so unsupported
-         * parameters are never sent to the API.
+         * Determines verified API parameter capabilities for known Gemini model families.
+         * Does NOT assume arbitrary future models share capabilities based only on a major-version
+         * prefix: unknown models and moving `-latest` aliases receive safe conservative defaults
+         * so unsupported parameters are never sent to the API.
          */
         fun forModel(modelName: String): GeminiModelCapabilities {
             val normalized = modelName.trim().removePrefix("models/").lowercase(Locale.US)
             if (normalized.isEmpty()) {
-                return GeminiModelCapabilities(ThinkingSupportMode.NONE, DEFAULT_ONLY)
+                return GeminiModelCapabilities(
+                    thinkingMode = ThinkingSupportMode.NONE,
+                    supportedThinkingLevels = DEFAULT_ONLY,
+                    supportsTemperature = false
+                )
             }
 
-            // Gemini Helium (supports MINIMAL..HIGH, prefers MINIMAL on fresh installs)
-            if (normalized == "gemini-helium" || normalized.startsWith("gemini-helium-")) {
+            // Moving aliases (`gemini-flash-latest`, `gemini-flash-lite-latest`, `gemini-pro-latest`):
+            // Target model can change over time; avoid sending version-specific parameters.
+            if (normalized.endsWith("-latest")) {
+                return GeminiModelCapabilities(
+                    thinkingMode = ThinkingSupportMode.NONE,
+                    supportedThinkingLevels = DEFAULT_ONLY,
+                    supportsTemperature = false
+                )
+            }
+
+            // Gemini Helium / Gemini 4 Helium:
+            // Supports MINIMAL..XHIGH; prefers MINIMAL on fresh installs; sampling params deprecated.
+            if (matchesModelFamily(normalized, "gemini-helium") ||
+                matchesModelFamily(normalized, "gemini-4-helium")
+            ) {
                 return GeminiModelCapabilities(
                     thinkingMode = ThinkingSupportMode.THINKING_LEVEL,
-                    supportedThinkingLevels = ALL_LEVELS,
-                    supportsTemperature = true,
+                    supportedThinkingLevels = LEVELS_MINIMAL_TO_XHIGH,
+                    supportsTemperature = false,
                     defaultFreshThinkingLevel = GeminiThinkingLevel.MINIMAL
                 )
             }
 
-            // Gemini 2.5 family uses thinkingBudget (never map thinkingLevel arbitrarily to thinkingBudget)
-            if (normalized.startsWith("gemini-2.5")) {
+            // Gemini 4 Neon & Hydrogen: LOW..XHIGH; sampling params deprecated.
+            if (matchesModelFamily(normalized, "gemini-4-neon") ||
+                matchesModelFamily(normalized, "gemini-4-hydrogen")
+            ) {
+                return GeminiModelCapabilities(
+                    thinkingMode = ThinkingSupportMode.THINKING_LEVEL,
+                    supportedThinkingLevels = LEVELS_LOW_TO_XHIGH,
+                    supportsTemperature = false
+                )
+            }
+
+            // Gemini 4 Carbon & Argon: LOW..HIGH; sampling params deprecated.
+            if (matchesModelFamily(normalized, "gemini-4-carbon") ||
+                matchesModelFamily(normalized, "gemini-4-argon")
+            ) {
+                return GeminiModelCapabilities(
+                    thinkingMode = ThinkingSupportMode.THINKING_LEVEL,
+                    supportedThinkingLevels = LEVELS_LOW_TO_HIGH,
+                    supportsTemperature = false
+                )
+            }
+
+            // Gemini 3.8 Flash & 3.7 Flash: LOW..HIGH (no MINIMAL, no XHIGH); sampling deprecated.
+            if (matchesModelFamily(normalized, "gemini-3.8-flash") ||
+                matchesModelFamily(normalized, "gemini-3.7-flash")
+            ) {
+                return GeminiModelCapabilities(
+                    thinkingMode = ThinkingSupportMode.THINKING_LEVEL,
+                    supportedThinkingLevels = LEVELS_LOW_TO_HIGH,
+                    supportsTemperature = false
+                )
+            }
+
+            // Gemini 3.6 Flash: MINIMAL..HIGH; sampling deprecated.
+            if (matchesModelFamily(normalized, "gemini-3.6-flash")) {
+                return GeminiModelCapabilities(
+                    thinkingMode = ThinkingSupportMode.THINKING_LEVEL,
+                    supportedThinkingLevels = LEVELS_MINIMAL_TO_HIGH,
+                    supportsTemperature = false
+                )
+            }
+
+            // Gemini 3.5 Flash / 3.5 Flash-Lite: MINIMAL..HIGH; sampling deprecated.
+            if (matchesModelFamily(normalized, "gemini-3.5-flash-lite") ||
+                matchesModelFamily(normalized, "gemini-3.5-flash")
+            ) {
+                return GeminiModelCapabilities(
+                    thinkingMode = ThinkingSupportMode.THINKING_LEVEL,
+                    supportedThinkingLevels = LEVELS_MINIMAL_TO_HIGH,
+                    supportsTemperature = false
+                )
+            }
+
+            // Gemini 3.1 Flash-Lite, 3.1 Flash, 3.0 Flash, 3 Flash: MINIMAL..HIGH; sampling supported.
+            if (matchesModelFamily(normalized, "gemini-3.1-flash-lite") ||
+                matchesModelFamily(normalized, "gemini-3.1-flash") ||
+                matchesModelFamily(normalized, "gemini-3.0-flash") ||
+                matchesModelFamily(normalized, "gemini-3-flash")
+            ) {
+                return GeminiModelCapabilities(
+                    thinkingMode = ThinkingSupportMode.THINKING_LEVEL,
+                    supportedThinkingLevels = LEVELS_MINIMAL_TO_HIGH,
+                    supportsTemperature = true
+                )
+            }
+
+            // Gemini 3.1 Pro, 3.0 Pro, 3 Pro: LOW..HIGH (no MINIMAL); sampling supported.
+            if (matchesModelFamily(normalized, "gemini-3.1-pro") ||
+                matchesModelFamily(normalized, "gemini-3.0-pro") ||
+                matchesModelFamily(normalized, "gemini-3-pro")
+            ) {
+                return GeminiModelCapabilities(
+                    thinkingMode = ThinkingSupportMode.THINKING_LEVEL,
+                    supportedThinkingLevels = LEVELS_LOW_TO_HIGH,
+                    supportsTemperature = true
+                )
+            }
+
+            // Gemini 2.5 family uses legacy thinkingBudget (never map thinkingLevel arbitrarily).
+            if (normalized.startsWith("gemini-2.5-")) {
                 return GeminiModelCapabilities(
                     thinkingMode = ThinkingSupportMode.THINKING_BUDGET_ONLY,
                     supportedThinkingLevels = DEFAULT_ONLY,
@@ -125,53 +249,24 @@ data class GeminiModelCapabilities(
                 )
             }
 
-            // Gemini 3.6+ Flash / Gemini 4+ families: sampling controls deprecated, MINIMAL may not be supported
-            if (normalized.startsWith("gemini-4") ||
-                normalized.startsWith("gemini-3.6") ||
-                normalized.startsWith("gemini-3.7") ||
-                normalized.startsWith("gemini-3.8") ||
-                normalized.startsWith("gemini-3.9")
+            // Legacy Gemini 1.5 / 2.0 and Gemma models: no thinkingConfig, sampling supported.
+            if (normalized.startsWith("gemini-2.0-") ||
+                normalized.startsWith("gemini-1.5-") ||
+                normalized.startsWith("gemma-")
             ) {
                 return GeminiModelCapabilities(
-                    thinkingMode = ThinkingSupportMode.THINKING_LEVEL,
-                    supportedThinkingLevels = LEVELS_WITHOUT_MINIMAL,
-                    supportsTemperature = false
-                )
-            }
-
-            // Gemini 3 / 3.1 / 3.5 Flash & Flash-Lite models support MINIMAL..HIGH
-            if (normalized.startsWith("gemini-3") && normalized.contains("flash")) {
-                return GeminiModelCapabilities(
-                    thinkingMode = ThinkingSupportMode.THINKING_LEVEL,
-                    supportedThinkingLevels = ALL_LEVELS,
+                    thinkingMode = ThinkingSupportMode.NONE,
+                    supportedThinkingLevels = DEFAULT_ONLY,
                     supportsTemperature = true
                 )
             }
 
-            // Gemini 3 / 3.1 / 3.5 Pro models support LOW/MEDIUM/HIGH (no MINIMAL)
-            if (normalized.startsWith("gemini-3") && normalized.contains("pro")) {
-                return GeminiModelCapabilities(
-                    thinkingMode = ThinkingSupportMode.THINKING_LEVEL,
-                    supportedThinkingLevels = LEVELS_WITHOUT_MINIMAL,
-                    supportsTemperature = true
-                )
-            }
-
-            // Other explicit Gemini 3 models (excluding deep-research)
-            if (normalized.startsWith("gemini-3") && !normalized.contains("deep-research")) {
-                return GeminiModelCapabilities(
-                    thinkingMode = ThinkingSupportMode.THINKING_LEVEL,
-                    supportedThinkingLevels = LEVELS_WITHOUT_MINIMAL,
-                    supportsTemperature = true
-                )
-            }
-
-            // Legacy Gemini 1.x / 2.0, Gemma, deep-research, aliases, or unknown models:
-            // safe behavior without sending unsupported thinkingConfig.
+            // Unknown or unverified models (including future versions): safe fallback without sending
+            // thinkingConfig or potentially deprecated sampling parameters.
             return GeminiModelCapabilities(
                 thinkingMode = ThinkingSupportMode.NONE,
                 supportedThinkingLevels = DEFAULT_ONLY,
-                supportsTemperature = true
+                supportsTemperature = false
             )
         }
     }
@@ -189,17 +284,26 @@ data class GeminiCustomKeyOverrides(
     val maxOutputTokens: Int? = null,
     /**
      * Temperature override string:
-     * - [GeminiSettingsStore.TEMP_INHERIT] or null -> inherit global temperature
-     * - [GeminiSettingsStore.TEMP_API_DEFAULT] -> omit temperature parameter in request
-     * - numeric float string (e.g. "0.1") -> explicit temperature value
+     * - [GeminiSettingsStore.PARAM_INHERIT] -> inherit global
+     * - [GeminiSettingsStore.PARAM_API_DEFAULT] -> omit parameter in request
+     * - numeric float string (e.g. "0.1") -> explicit value
      */
-    val temperaturePref: String = GeminiSettingsStore.TEMP_INHERIT
+    val temperaturePref: String = GeminiSettingsStore.PARAM_INHERIT,
+    /** Top-K override string: inherit / api_default / integer string (1..100). */
+    val topKPref: String = GeminiSettingsStore.PARAM_INHERIT,
+    /** Top-P override string: inherit / api_default / float string (0.0..1.0). */
+    val topPPref: String = GeminiSettingsStore.PARAM_INHERIT,
+    /** Timeout override in seconds, or null/<=0 to inherit global timeout. */
+    val timeoutSeconds: Int? = null
 ) {
     fun hasAnyOverride(): Boolean =
         !model.isNullOrBlank() ||
             thinkingLevel != CustomThinkingLevelSetting.INHERIT ||
             (maxOutputTokens != null && maxOutputTokens > 0) ||
-            temperaturePref != GeminiSettingsStore.TEMP_INHERIT
+            temperaturePref != GeminiSettingsStore.PARAM_INHERIT ||
+            topKPref != GeminiSettingsStore.PARAM_INHERIT ||
+            topPPref != GeminiSettingsStore.PARAM_INHERIT ||
+            (timeoutSeconds != null && timeoutSeconds > 0)
 }
 
 /**
@@ -213,18 +317,26 @@ data class ResolvedGeminiConfig(
     val maxOutputTokens: Int,
     /** Effective temperature to send, or null to omit `temperature` (API default / unsupported). */
     val temperature: Float?,
-    val topK: Int? = 1,
-    val topP: Float? = 0.95f,
+    /** Effective topK to send, or null to omit `topK` (API default / unsupported). */
+    val topK: Int? = null,
+    /** Effective topP to send, or null to omit `topP` (API default / unsupported). */
+    val topP: Float? = null,
+    val timeoutSeconds: Int = Defaults.PREF_GEMINI_TIMEOUT_SECONDS,
     val autoRetryEnabled: Boolean = false,
-    val diagnosticsEnabled: Boolean = false
+    val diagnosticsEnabled: Boolean = false,
+    val customKeyIndex: Int? = null
 )
 
 object GeminiSettingsStore {
-    const val TEMP_INHERIT = "inherit"
-    const val TEMP_API_DEFAULT = "api_default"
+    const val PARAM_INHERIT = "inherit"
+    const val PARAM_API_DEFAULT = "api_default"
+    // Backwards-compatible aliases
+    const val TEMP_INHERIT = PARAM_INHERIT
+    const val TEMP_API_DEFAULT = PARAM_API_DEFAULT
+
     const val DEFAULT_TEMPERATURE_PREF = "0.1"
-    const val DEFAULT_TOP_K = 1
-    const val DEFAULT_TOP_P = 0.95f
+    const val LEGACY_TOP_K_PREF = "1"
+    const val LEGACY_TOP_P_PREF = "0.95"
 
     const val MIN_CUSTOM_KEY_INDEX = 1
     const val MAX_CUSTOM_KEY_INDEX = 10
@@ -233,8 +345,14 @@ object GeminiSettingsStore {
     const val PREF_CUSTOM_AI_GEMINI_THINKING_PREFIX = "pref_custom_ai_gemini_thinking_"
     const val PREF_CUSTOM_AI_GEMINI_MAX_TOKENS_PREFIX = "pref_custom_ai_gemini_max_tokens_"
     const val PREF_CUSTOM_AI_GEMINI_TEMP_PREFIX = "pref_custom_ai_gemini_temp_"
+    const val PREF_CUSTOM_AI_GEMINI_TOP_K_PREFIX = "pref_custom_ai_gemini_top_k_"
+    const val PREF_CUSTOM_AI_GEMINI_TOP_P_PREFIX = "pref_custom_ai_gemini_top_p_"
+    const val PREF_CUSTOM_AI_GEMINI_TIMEOUT_PREFIX = "pref_custom_ai_gemini_timeout_"
 
     val TEMPERATURE_PRESETS = listOf("0.0", "0.1", "0.2", "0.3", "0.5", "0.7", "1.0")
+    val TOP_K_PRESETS = listOf("1", "10", "20", "40", "64")
+    val TOP_P_PRESETS = listOf("0.5", "0.8", "0.9", "0.95", "1.0")
+    val TIMEOUT_PRESETS_SECONDS = listOf(5, 10, 15, 20, 30, 45, 60)
 
     private val _modelRevision = MutableStateFlow(0)
     val modelRevision: StateFlow<Int> = _modelRevision.asStateFlow()
@@ -271,16 +389,67 @@ object GeminiSettingsStore {
     fun getGlobalTemperaturePref(prefs: SharedPreferences): String {
         val raw = prefs.getString(Settings.PREF_GEMINI_TEMPERATURE, DEFAULT_TEMPERATURE_PREF)?.trim()
         if (raw.isNullOrEmpty()) return DEFAULT_TEMPERATURE_PREF
-        if (raw.equals(TEMP_API_DEFAULT, ignoreCase = true)) return TEMP_API_DEFAULT
-        return parseTemperature(raw)?.let { formatTemperature(it) } ?: DEFAULT_TEMPERATURE_PREF
+        if (raw.equals(PARAM_API_DEFAULT, ignoreCase = true)) return PARAM_API_DEFAULT
+        return parseTemperature(raw)?.let { formatDecimal(it) } ?: DEFAULT_TEMPERATURE_PREF
     }
 
     fun setGlobalTemperaturePref(prefs: SharedPreferences, value: String) {
         val normalized = when {
-            value.equals(TEMP_API_DEFAULT, ignoreCase = true) -> TEMP_API_DEFAULT
-            else -> parseTemperature(value)?.let { formatTemperature(it) } ?: DEFAULT_TEMPERATURE_PREF
+            value.equals(PARAM_API_DEFAULT, ignoreCase = true) -> PARAM_API_DEFAULT
+            else -> parseTemperature(value)?.let { formatDecimal(it) } ?: DEFAULT_TEMPERATURE_PREF
         }
         prefs.edit().putString(Settings.PREF_GEMINI_TEMPERATURE, normalized).apply()
+    }
+
+    fun getGlobalTopKPref(prefs: SharedPreferences): String {
+        val stored = prefs.getString(Settings.PREF_GEMINI_TOP_K, null)?.trim()
+        if (!stored.isNullOrEmpty()) {
+            if (stored.equals(PARAM_API_DEFAULT, ignoreCase = true)) return PARAM_API_DEFAULT
+            return parseTopK(stored)?.toString() ?: PARAM_API_DEFAULT
+        }
+        return if (prefs.getBoolean(Settings.PREF_GEMINI_PRESERVE_LEGACY_THINKING, false)) {
+            LEGACY_TOP_K_PREF
+        } else {
+            PARAM_API_DEFAULT
+        }
+    }
+
+    fun setGlobalTopKPref(prefs: SharedPreferences, value: String) {
+        val normalized = when {
+            value.equals(PARAM_API_DEFAULT, ignoreCase = true) -> PARAM_API_DEFAULT
+            else -> parseTopK(value)?.toString() ?: PARAM_API_DEFAULT
+        }
+        prefs.edit().putString(Settings.PREF_GEMINI_TOP_K, normalized).apply()
+    }
+
+    fun getGlobalTopPPref(prefs: SharedPreferences): String {
+        val stored = prefs.getString(Settings.PREF_GEMINI_TOP_P, null)?.trim()
+        if (!stored.isNullOrEmpty()) {
+            if (stored.equals(PARAM_API_DEFAULT, ignoreCase = true)) return PARAM_API_DEFAULT
+            return parseTopP(stored)?.let { formatDecimal(it) } ?: PARAM_API_DEFAULT
+        }
+        return if (prefs.getBoolean(Settings.PREF_GEMINI_PRESERVE_LEGACY_THINKING, false)) {
+            LEGACY_TOP_P_PREF
+        } else {
+            PARAM_API_DEFAULT
+        }
+    }
+
+    fun setGlobalTopPPref(prefs: SharedPreferences, value: String) {
+        val normalized = when {
+            value.equals(PARAM_API_DEFAULT, ignoreCase = true) -> PARAM_API_DEFAULT
+            else -> parseTopP(value)?.let { formatDecimal(it) } ?: PARAM_API_DEFAULT
+        }
+        prefs.edit().putString(Settings.PREF_GEMINI_TOP_P, normalized).apply()
+    }
+
+    fun getGlobalTimeoutSeconds(prefs: SharedPreferences): Int {
+        val stored = prefs.getInt(Settings.PREF_GEMINI_TIMEOUT_SECONDS, Defaults.PREF_GEMINI_TIMEOUT_SECONDS)
+        return stored.takeIf { it in 5..60 } ?: Defaults.PREF_GEMINI_TIMEOUT_SECONDS
+    }
+
+    fun setGlobalTimeoutSeconds(prefs: SharedPreferences, seconds: Int) {
+        prefs.edit().putInt(Settings.PREF_GEMINI_TIMEOUT_SECONDS, seconds.coerceIn(5, 60)).apply()
     }
 
     fun isAutoRetryEnabled(prefs: SharedPreferences): Boolean =
@@ -305,31 +474,39 @@ object GeminiSettingsStore {
         val thinking = CustomThinkingLevelSetting.fromPrefValue(
             prefs.getString(PREF_CUSTOM_AI_GEMINI_THINKING_PREFIX + keyIndex, CustomThinkingLevelSetting.INHERIT.prefValue)
         )
-        val rawTokens = prefs.getInt(PREF_CUSTOM_AI_GEMINI_MAX_TOKENS_PREFIX + keyIndex, 0)
-        val maxTokens = rawTokens.takeIf { it > 0 }
-        val rawTemp = prefs.getString(PREF_CUSTOM_AI_GEMINI_TEMP_PREFIX + keyIndex, TEMP_INHERIT)?.trim()
-        val tempPref = when {
-            rawTemp.isNullOrEmpty() || rawTemp.equals(TEMP_INHERIT, ignoreCase = true) -> TEMP_INHERIT
-            rawTemp.equals(TEMP_API_DEFAULT, ignoreCase = true) -> TEMP_API_DEFAULT
-            else -> parseTemperature(rawTemp)?.let { formatTemperature(it) } ?: TEMP_INHERIT
-        }
+        val maxTokens = prefs.getInt(PREF_CUSTOM_AI_GEMINI_MAX_TOKENS_PREFIX + keyIndex, 0).takeIf { it > 0 }
+        val tempPref = normalizeDecimalOverride(
+            prefs.getString(PREF_CUSTOM_AI_GEMINI_TEMP_PREFIX + keyIndex, PARAM_INHERIT),
+            ::parseTemperature
+        )
+        val topKPref = normalizeTopKOverride(
+            prefs.getString(PREF_CUSTOM_AI_GEMINI_TOP_K_PREFIX + keyIndex, PARAM_INHERIT)
+        )
+        val topPPref = normalizeDecimalOverride(
+            prefs.getString(PREF_CUSTOM_AI_GEMINI_TOP_P_PREFIX + keyIndex, PARAM_INHERIT),
+            ::parseTopP
+        )
+        val timeoutSec = prefs.getInt(PREF_CUSTOM_AI_GEMINI_TIMEOUT_PREFIX + keyIndex, 0)
+            .takeIf { it in 5..60 }
+
         return GeminiCustomKeyOverrides(
             model = model,
             thinkingLevel = thinking,
             maxOutputTokens = maxTokens,
-            temperaturePref = tempPref
+            temperaturePref = tempPref,
+            topKPref = topKPref,
+            topPPref = topPPref,
+            timeoutSeconds = timeoutSec
         )
     }
 
     fun saveCustomKeyOverrides(prefs: SharedPreferences, keyIndex: Int, overrides: GeminiCustomKeyOverrides) {
         if (keyIndex !in MIN_CUSTOM_KEY_INDEX..MAX_CUSTOM_KEY_INDEX) return
         val editor = prefs.edit()
+
         val cleanModel = overrides.model?.trim()
-        if (cleanModel.isNullOrEmpty()) {
-            editor.remove(PREF_CUSTOM_AI_GEMINI_MODEL_PREFIX + keyIndex)
-        } else {
-            editor.putString(PREF_CUSTOM_AI_GEMINI_MODEL_PREFIX + keyIndex, cleanModel)
-        }
+        if (cleanModel.isNullOrEmpty()) editor.remove(PREF_CUSTOM_AI_GEMINI_MODEL_PREFIX + keyIndex)
+        else editor.putString(PREF_CUSTOM_AI_GEMINI_MODEL_PREFIX + keyIndex, cleanModel)
 
         if (overrides.thinkingLevel == CustomThinkingLevelSetting.INHERIT) {
             editor.remove(PREF_CUSTOM_AI_GEMINI_THINKING_PREFIX + keyIndex)
@@ -338,25 +515,23 @@ object GeminiSettingsStore {
         }
 
         val tokens = overrides.maxOutputTokens
-        if (tokens == null || tokens <= 0) {
-            editor.remove(PREF_CUSTOM_AI_GEMINI_MAX_TOKENS_PREFIX + keyIndex)
-        } else {
-            editor.putInt(PREF_CUSTOM_AI_GEMINI_MAX_TOKENS_PREFIX + keyIndex, tokens)
+        if (tokens == null || tokens <= 0) editor.remove(PREF_CUSTOM_AI_GEMINI_MAX_TOKENS_PREFIX + keyIndex)
+        else editor.putInt(PREF_CUSTOM_AI_GEMINI_MAX_TOKENS_PREFIX + keyIndex, tokens)
+
+        writeStringOverride(editor, PREF_CUSTOM_AI_GEMINI_TEMP_PREFIX + keyIndex, overrides.temperaturePref) {
+            parseTemperature(it)?.let(::formatDecimal)
+        }
+        writeStringOverride(editor, PREF_CUSTOM_AI_GEMINI_TOP_K_PREFIX + keyIndex, overrides.topKPref) {
+            parseTopK(it)?.toString()
+        }
+        writeStringOverride(editor, PREF_CUSTOM_AI_GEMINI_TOP_P_PREFIX + keyIndex, overrides.topPPref) {
+            parseTopP(it)?.let(::formatDecimal)
         }
 
-        val temp = overrides.temperaturePref.trim()
-        if (temp.isEmpty() || temp.equals(TEMP_INHERIT, ignoreCase = true)) {
-            editor.remove(PREF_CUSTOM_AI_GEMINI_TEMP_PREFIX + keyIndex)
-        } else if (temp.equals(TEMP_API_DEFAULT, ignoreCase = true)) {
-            editor.putString(PREF_CUSTOM_AI_GEMINI_TEMP_PREFIX + keyIndex, TEMP_API_DEFAULT)
-        } else {
-            val parsed = parseTemperature(temp)
-            if (parsed != null) {
-                editor.putString(PREF_CUSTOM_AI_GEMINI_TEMP_PREFIX + keyIndex, formatTemperature(parsed))
-            } else {
-                editor.remove(PREF_CUSTOM_AI_GEMINI_TEMP_PREFIX + keyIndex)
-            }
-        }
+        val timeoutSec = overrides.timeoutSeconds
+        if (timeoutSec == null || timeoutSec !in 5..60) editor.remove(PREF_CUSTOM_AI_GEMINI_TIMEOUT_PREFIX + keyIndex)
+        else editor.putInt(PREF_CUSTOM_AI_GEMINI_TIMEOUT_PREFIX + keyIndex, timeoutSec)
+
         editor.apply()
     }
 
@@ -367,6 +542,9 @@ object GeminiSettingsStore {
             .remove(PREF_CUSTOM_AI_GEMINI_THINKING_PREFIX + keyIndex)
             .remove(PREF_CUSTOM_AI_GEMINI_MAX_TOKENS_PREFIX + keyIndex)
             .remove(PREF_CUSTOM_AI_GEMINI_TEMP_PREFIX + keyIndex)
+            .remove(PREF_CUSTOM_AI_GEMINI_TOP_K_PREFIX + keyIndex)
+            .remove(PREF_CUSTOM_AI_GEMINI_TOP_P_PREFIX + keyIndex)
+            .remove(PREF_CUSTOM_AI_GEMINI_TIMEOUT_PREFIX + keyIndex)
             .apply()
     }
 
@@ -384,8 +562,10 @@ object GeminiSettingsStore {
         val resolvedModel = overrides.model?.takeIf { it.isNotBlank() } ?: globalModel.trim()
         val capabilities = GeminiModelCapabilities.forModel(resolvedModel)
 
+        // Inherit resolves the global keyboard setting (based on the global model when unset),
+        // then applies the effective model's capabilities so unsupported levels safely fall back to API default.
         val requestedThinking = overrides.thinkingLevel.toThinkingLevelOrNull()
-            ?: getGlobalThinkingLevel(prefs, resolvedModel)
+            ?: getGlobalThinkingLevel(prefs, globalModel.trim())
 
         val effectiveThinking = if (
             requestedThinking != GeminiThinkingLevel.DEFAULT &&
@@ -400,17 +580,28 @@ object GeminiSettingsStore {
             .takeIf { it > 0 } ?: Defaults.PREF_CLOUD_AI_MAX_TOKENS
         val resolvedMaxTokens = overrides.maxOutputTokens?.takeIf { it > 0 } ?: globalMaxTokens
 
-        val tempPref = if (overrides.temperaturePref == TEMP_INHERIT) {
-            getGlobalTemperaturePref(prefs)
-        } else {
-            overrides.temperaturePref
-        }
-
-        val resolvedTemp = if (!capabilities.supportsTemperature || tempPref.equals(TEMP_API_DEFAULT, ignoreCase = true)) {
+        val tempPref = if (overrides.temperaturePref == PARAM_INHERIT) getGlobalTemperaturePref(prefs) else overrides.temperaturePref
+        val resolvedTemp = if (!capabilities.supportsTemperature || tempPref.equals(PARAM_API_DEFAULT, ignoreCase = true)) {
             null
         } else {
             parseTemperature(tempPref)?.coerceIn(capabilities.minTemperature, capabilities.maxTemperature)
         }
+
+        val topKPref = if (overrides.topKPref == PARAM_INHERIT) getGlobalTopKPref(prefs) else overrides.topKPref
+        val resolvedTopK = if (!capabilities.supportsTopK || topKPref.equals(PARAM_API_DEFAULT, ignoreCase = true)) {
+            null
+        } else {
+            parseTopK(topKPref)?.coerceIn(capabilities.minTopK, capabilities.maxTopK)
+        }
+
+        val topPPref = if (overrides.topPPref == PARAM_INHERIT) getGlobalTopPPref(prefs) else overrides.topPPref
+        val resolvedTopP = if (!capabilities.supportsTopP || topPPref.equals(PARAM_API_DEFAULT, ignoreCase = true)) {
+            null
+        } else {
+            parseTopP(topPPref)?.coerceIn(capabilities.minTopP, capabilities.maxTopP)
+        }
+
+        val resolvedTimeout = overrides.timeoutSeconds?.takeIf { it in 5..60 } ?: getGlobalTimeoutSeconds(prefs)
 
         return ResolvedGeminiConfig(
             model = resolvedModel,
@@ -418,22 +609,71 @@ object GeminiSettingsStore {
             effectiveThinkingLevel = effectiveThinking,
             maxOutputTokens = resolvedMaxTokens,
             temperature = resolvedTemp,
-            topK = if (capabilities.supportsTemperature) DEFAULT_TOP_K else null,
-            topP = if (capabilities.supportsTemperature) DEFAULT_TOP_P else null,
+            topK = resolvedTopK,
+            topP = resolvedTopP,
+            timeoutSeconds = resolvedTimeout,
             autoRetryEnabled = isAutoRetryEnabled(prefs),
-            diagnosticsEnabled = isDiagnosticsEnabled(prefs)
+            diagnosticsEnabled = isDiagnosticsEnabled(prefs),
+            customKeyIndex = customKeyIndex
         )
     }
 
     fun parseTemperature(raw: String?): Float? {
-        val trimmed = raw?.trim()?.replace(',', '.') ?: return null
-        val value = trimmed.toFloatOrNull() ?: return null
+        val value = raw?.trim()?.replace(',', '.')?.toFloatOrNull() ?: return null
         if (value.isNaN() || value.isInfinite()) return null
         return value.takeIf { it in 0.0f..2.0f }
     }
 
-    fun formatTemperature(value: Float): String {
+    fun parseTopK(raw: String?): Int? {
+        val value = raw?.trim()?.toIntOrNull() ?: return null
+        return value.takeIf { it in 1..100 }
+    }
+
+    fun parseTopP(raw: String?): Float? {
+        val value = raw?.trim()?.replace(',', '.')?.toFloatOrNull() ?: return null
+        if (value.isNaN() || value.isInfinite()) return null
+        return value.takeIf { it in 0.0f..1.0f }
+    }
+
+    fun formatTemperature(value: Float): String = formatDecimal(value)
+
+    fun formatDecimal(value: Float): String {
         val formatted = String.format(Locale.US, "%.2f", value)
         return formatted.trimEnd('0').let { if (it.endsWith(".")) "${it}0" else it }
+    }
+
+    private fun normalizeDecimalOverride(raw: String?, parser: (String?) -> Float?): String {
+        val trimmed = raw?.trim()
+        return when {
+            trimmed.isNullOrEmpty() || trimmed.equals(PARAM_INHERIT, ignoreCase = true) -> PARAM_INHERIT
+            trimmed.equals(PARAM_API_DEFAULT, ignoreCase = true) -> PARAM_API_DEFAULT
+            else -> parser(trimmed)?.let(::formatDecimal) ?: PARAM_INHERIT
+        }
+    }
+
+    private fun normalizeTopKOverride(raw: String?): String {
+        val trimmed = raw?.trim()
+        return when {
+            trimmed.isNullOrEmpty() || trimmed.equals(PARAM_INHERIT, ignoreCase = true) -> PARAM_INHERIT
+            trimmed.equals(PARAM_API_DEFAULT, ignoreCase = true) -> PARAM_API_DEFAULT
+            else -> parseTopK(trimmed)?.toString() ?: PARAM_INHERIT
+        }
+    }
+
+    private fun writeStringOverride(
+        editor: SharedPreferences.Editor,
+        key: String,
+        value: String,
+        normalizer: (String) -> String?
+    ) {
+        val trimmed = value.trim()
+        when {
+            trimmed.isEmpty() || trimmed.equals(PARAM_INHERIT, ignoreCase = true) -> editor.remove(key)
+            trimmed.equals(PARAM_API_DEFAULT, ignoreCase = true) -> editor.putString(key, PARAM_API_DEFAULT)
+            else -> {
+                val normalized = normalizer(trimmed)
+                if (normalized != null) editor.putString(key, normalized) else editor.remove(key)
+            }
+        }
     }
 }

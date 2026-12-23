@@ -1761,6 +1761,7 @@
     <string name="gemini_thinking_level_low">Низкий (Low)</string>
     <string name="gemini_thinking_level_medium">Средний (Medium)</string>
     <string name="gemini_thinking_level_high">Высокий (High)</string>
+    <string name="gemini_thinking_level_xhigh">Максимальный (XHigh)</string>
     <string name="gemini_thinking_budget_only_summary">Недоступно для %1$s (используется thinkingBudget; thinkingConfig не отправляется)</string>
     <string name="gemini_thinking_unsupported_summary">Не поддерживается моделью %1$s (thinkingConfig не отправляется)</string>
     <string name="gemini_temperature_title">Температура (Temperature)</string>
@@ -1827,4 +1828,6 @@
     <string name="gemini_err_max_tokens">Ответ обрезан из-за лимита токенов. Исходный текст сохранён.</string>
     <string name="gemini_err_incomplete_response">Незавершённый ответ Gemini (%1$s). Исходный текст сохранён.</string>
     <string name="gemini_err_unknown">Ошибка Gemini API (%1$s).</string>
+    <string name="gemini_api_key_valid_rate_limited">API-ключ действителен, но сейчас действует лимит запросов (HTTP 429).</string>
+    <string name="gemini_model_test_success">Модель %1$s ответила OK за %2$d мс.</string>
 </resources>

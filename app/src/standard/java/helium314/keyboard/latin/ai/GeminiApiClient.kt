@@ -239,11 +239,25 @@ data class GeminiGenerateResult(
     val stats: GeminiRequestStats
 )
 
+enum class GeminiKeyCheckStatus {
+    VALID,
+    INVALID_KEY,
+    QUOTA_OR_RATE_LIMIT,
+    SERVER_UNAVAILABLE,
+    NETWORK_OR_TIMEOUT,
+    UNKNOWN_ERROR
+}
+
+data class GeminiKeyCheckResult(
+    val status: GeminiKeyCheckStatus,
+    val httpStatus: Int? = null
+)
+
 /**
  * Direct REST API client for Google Gemini (`v1beta/models/{model}:generateContent`).
  * Supports `thinkingConfig.thinkingLevel`, custom `maxOutputTokens` and sampling controls,
  * strict finishReason == STOP enforcement, privacy-safe structured error handling,
- * RFC-compliant Retry-After / RetryInfo handling, and total deadline enforcement.
+ * RFC-compliant Retry-After / RetryInfo handling, free API key verification, and total deadline enforcement.
  */
 class GeminiApiClient(
     private val transport: GeminiHttpTransport = UrlConnectionGeminiTransport(),
@@ -251,6 +265,78 @@ class GeminiApiClient(
     private val sleeper: suspend (Long) -> Unit = { delay(it) },
     private val baseEndpoint: String = DEFAULT_BASE_ENDPOINT
 ) {
+    /**
+     * Verifies API key validity via the non-billed `GET /v1beta/models?pageSize=1` endpoint.
+     * Never misclassifies temporary 429, 5xx, or timeout failures as an invalid API key.
+     */
+    suspend fun verifyApiKey(
+        apiKey: String,
+        timeoutMs: Long = 10_000L
+    ): GeminiKeyCheckResult {
+        val url = "${baseEndpoint.trimEnd('/')}/models?pageSize=1"
+        val budgetMs = timeoutMs.coerceIn(3_000L, 60_000L)
+        return try {
+            withTimeout(budgetMs) {
+                val response = transport.execute(
+                    GeminiHttpRequest(
+                        method = "GET",
+                        url = url,
+                        apiKey = apiKey,
+                        body = null,
+                        connectTimeoutMs = budgetMs.toInt().coerceAtMost(10_000),
+                        readTimeoutMs = budgetMs.toInt()
+                    )
+                )
+                when (response.statusCode) {
+                    in 200..299 -> GeminiKeyCheckResult(GeminiKeyCheckStatus.VALID, response.statusCode)
+                    401, 403 -> GeminiKeyCheckResult(GeminiKeyCheckStatus.INVALID_KEY, response.statusCode)
+                    429 -> GeminiKeyCheckResult(GeminiKeyCheckStatus.QUOTA_OR_RATE_LIMIT, response.statusCode)
+                    in 500..599 -> GeminiKeyCheckResult(GeminiKeyCheckStatus.SERVER_UNAVAILABLE, response.statusCode)
+                    else -> GeminiKeyCheckResult(GeminiKeyCheckStatus.UNKNOWN_ERROR, response.statusCode)
+                }
+            }
+        } catch (ce: CancellationException) {
+            if (ce is TimeoutCancellationException) {
+                GeminiKeyCheckResult(GeminiKeyCheckStatus.NETWORK_OR_TIMEOUT, null)
+            } else {
+                throw ce
+            }
+        } catch (_: IOException) {
+            GeminiKeyCheckResult(GeminiKeyCheckStatus.NETWORK_OR_TIMEOUT, null)
+        } catch (_: Throwable) {
+            GeminiKeyCheckResult(GeminiKeyCheckStatus.UNKNOWN_ERROR, null)
+        }
+    }
+
+    /**
+     * Tests generation on the selected model independently from API key authentication.
+     * Uses safe minimal thinking (when supported) and an ample token cap so thinking overhead
+     * does not cause spurious MAX_TOKENS failures.
+     */
+    suspend fun testModelGeneration(
+        apiKey: String,
+        config: ResolvedGeminiConfig
+    ): Result<GeminiGenerateResult> {
+        val caps = GeminiModelCapabilities.forModel(config.model)
+        val safeThinking = if (caps.supportsThinkingLevel(GeminiThinkingLevel.MINIMAL)) {
+            GeminiThinkingLevel.MINIMAL
+        } else {
+            null
+        }
+        val testConfig = config.copy(
+            requestedThinkingLevel = safeThinking ?: GeminiThinkingLevel.DEFAULT,
+            effectiveThinkingLevel = safeThinking,
+            maxOutputTokens = maxOf(config.maxOutputTokens, 256),
+            autoRetryEnabled = false
+        )
+        return generateContent(
+            apiKey = apiKey,
+            prompt = "Reply with only: OK",
+            config = testConfig,
+            showThinking = false
+        )
+    }
+
     suspend fun generateContent(
         apiKey: String,
         prompt: String,
@@ -258,107 +344,154 @@ class GeminiApiClient(
         showThinking: Boolean = false
     ): Result<GeminiGenerateResult> {
         val startMs = clockMs()
+        val totalTimeoutMs = (config.timeoutSeconds.coerceIn(5, 60)) * 1000L
+        val deadlineMs = startMs + totalTimeoutMs
         val requestJson = buildGenerateContentRequestJson(prompt, config, showThinking)
         val url = buildEndpointUrl(config.model)
 
         var attempt = 0
         val maxAttempts = if (config.autoRetryEnabled) 2 else 1
 
-        while (true) {
-            attempt++
-            val httpRequest = GeminiHttpRequest(
-                method = "POST",
-                url = url,
-                apiKey = apiKey,
-                body = requestJson.toString()
-            )
-            val response = try {
-                transport.post(httpRequest)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: SocketTimeoutException) {
-                val error = GeminiApiError(
-                    type = GeminiErrorType.TIMEOUT,
-                    userMessage = "Gemini request timed out. Please try again.",
-                    technicalDetail = "socket_timeout",
-                    attempts = attempt
-                )
-                // Do not auto-retry after network timeout to avoid potential double-billing.
-                return Result.failure(GeminiApiException(error))
-            } catch (_: UnknownHostException) {
-                return Result.failure(
-                    GeminiApiException(
-                        GeminiApiError(
-                            type = GeminiErrorType.NO_INTERNET,
-                            userMessage = "No internet connection or unable to reach Google Gemini.",
-                            technicalDetail = "unknown_host",
+        return try {
+            withTimeout(totalTimeoutMs) {
+                while (true) {
+                    attempt++
+                    val remainingBeforeCall = (deadlineMs - clockMs()).coerceAtLeast(1L)
+                    if (remainingBeforeCall <= 0L) {
+                        return@withTimeout Result.failure(
+                            GeminiApiException(
+                                GeminiApiError(
+                                    type = GeminiErrorType.TIMEOUT,
+                                    userMessage = "Gemini request timed out. Original text preserved.",
+                                    technicalDetail = "deadline_exceeded",
+                                    attempts = attempt
+                                )
+                            )
+                        )
+                    }
+                    val connectTimeout = remainingBeforeCall.toInt().coerceIn(1_000, 10_000)
+                    val readTimeout = remainingBeforeCall.toInt().coerceAtLeast(1_000)
+                    val httpRequest = GeminiHttpRequest(
+                        method = "POST",
+                        url = url,
+                        apiKey = apiKey,
+                        body = requestJson.toString(),
+                        connectTimeoutMs = connectTimeout,
+                        readTimeoutMs = readTimeout
+                    )
+                    val response = try {
+                        transport.execute(httpRequest)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: SocketTimeoutException) {
+                        val error = GeminiApiError(
+                            type = GeminiErrorType.TIMEOUT,
+                            userMessage = "Gemini request timed out. Original text preserved.",
+                            technicalDetail = "socket_timeout",
                             attempts = attempt
                         )
-                    )
-                )
-            } catch (_: ConnectException) {
-                return Result.failure(
-                    GeminiApiException(
-                        GeminiApiError(
-                            type = GeminiErrorType.NO_INTERNET,
-                            userMessage = "Unable to connect to Google Gemini.",
-                            technicalDetail = "connect_failed",
+                        // Do not auto-retry after network timeout to avoid potential double-billing.
+                        return@withTimeout Result.failure(GeminiApiException(error))
+                    } catch (_: UnknownHostException) {
+                        return@withTimeout Result.failure(
+                            GeminiApiException(
+                                GeminiApiError(
+                                    type = GeminiErrorType.NO_INTERNET,
+                                    userMessage = "No internet connection or unable to reach Google Gemini.",
+                                    technicalDetail = "unknown_host",
+                                    attempts = attempt
+                                )
+                            )
+                        )
+                    } catch (_: ConnectException) {
+                        return@withTimeout Result.failure(
+                            GeminiApiException(
+                                GeminiApiError(
+                                    type = GeminiErrorType.NO_INTERNET,
+                                    userMessage = "Unable to connect to Google Gemini.",
+                                    technicalDetail = "connect_failed",
+                                    attempts = attempt
+                                )
+                            )
+                        )
+                    } catch (_: IOException) {
+                        return@withTimeout Result.failure(
+                            GeminiApiException(
+                                GeminiApiError(
+                                    type = GeminiErrorType.NO_INTERNET,
+                                    userMessage = "Network error while contacting Gemini.",
+                                    technicalDetail = "io_error",
+                                    attempts = attempt
+                                )
+                            )
+                        )
+                    } catch (_: Throwable) {
+                        return@withTimeout Result.failure(
+                            GeminiApiException(
+                                GeminiApiError(
+                                    type = GeminiErrorType.UNKNOWN,
+                                    userMessage = "Unexpected Gemini error.",
+                                    technicalDetail = "unexpected_transport_error",
+                                    attempts = attempt
+                                )
+                            )
+                        )
+                    }
+
+                    if (response.statusCode in 200..299) {
+                        val durationMs = (clockMs() - startMs).coerceAtLeast(0L)
+                        return@withTimeout parseSuccessResponse(
+                            responseBody = response.body,
+                            httpStatus = response.statusCode,
+                            config = config,
+                            showThinking = showThinking,
+                            durationMs = durationMs,
+                            timestampMs = clockMs(),
                             attempts = attempt
                         )
+                    }
+
+                    val apiError = mapHttpError(
+                        statusCode = response.statusCode,
+                        responseBody = response.body,
+                        retryAfterHeader = response.retryAfterHeader,
+                        nowMs = clockMs(),
+                        attempts = attempt
                     )
-                )
-            } catch (_: IOException) {
-                return Result.failure(
-                    GeminiApiException(
-                        GeminiApiError(
-                            type = GeminiErrorType.NO_INTERNET,
-                            userMessage = "Network error while contacting Gemini.",
-                            technicalDetail = "io_error",
-                            attempts = attempt
-                        )
-                    )
-                )
-            } catch (_: Throwable) {
-                return Result.failure(
+                    if (attempt < maxAttempts && shouldRetry(apiError)) {
+                        val retryDelay = computeRetryDelayMs(apiError)
+                        val remainingForRetry = deadlineMs - clockMs()
+                        // Only retry if delay <= 3s AND enough time remains for the retry call itself.
+                        if (retryDelay != null && retryDelay + MIN_RETRY_CALL_BUDGET_MS <= remainingForRetry) {
+                            sleeper(retryDelay)
+                            continue
+                        }
+                    }
+                    return@withTimeout Result.failure(GeminiApiException(apiError))
+                }
+                @Suppress("UNREACHABLE_CODE")
+                Result.failure(
                     GeminiApiException(
                         GeminiApiError(
                             type = GeminiErrorType.UNKNOWN,
                             userMessage = "Unexpected Gemini error.",
-                            technicalDetail = "unexpected_transport_error",
+                            technicalDetail = "loop_exit",
                             attempts = attempt
                         )
                     )
                 )
             }
-
-            if (response.statusCode in 200..299) {
-                val durationMs = (clockMs() - startMs).coerceAtLeast(0L)
-                return parseSuccessResponse(
-                    responseBody = response.body,
-                    httpStatus = response.statusCode,
-                    config = config,
-                    showThinking = showThinking,
-                    durationMs = durationMs,
-                    timestampMs = clockMs(),
-                    attempts = attempt
+        } catch (_: TimeoutCancellationException) {
+            Result.failure(
+                GeminiApiException(
+                    GeminiApiError(
+                        type = GeminiErrorType.TIMEOUT,
+                        userMessage = "Gemini request timed out. Original text preserved.",
+                        technicalDetail = "total_timeout_exceeded",
+                        attempts = attempt.coerceAtLeast(1)
+                    )
                 )
-            }
-
-            val apiError = mapHttpError(
-                statusCode = response.statusCode,
-                responseBody = response.body,
-                retryAfterHeader = response.retryAfterHeader,
-                nowMs = clockMs(),
-                attempts = attempt
             )
-            if (attempt < maxAttempts && shouldRetry(apiError)) {
-                val retryDelay = computeRetryDelayMs(apiError)
-                if (retryDelay != null) {
-                    sleeper(retryDelay)
-                    continue
-                }
-            }
-            return Result.failure(GeminiApiException(apiError))
         }
     }
 
@@ -389,6 +522,7 @@ class GeminiApiClient(
         const val DEFAULT_BASE_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta"
         private const val DEFAULT_RETRY_DELAY_MS = 1_000L
         const val MAX_AUTO_RETRY_DELAY_MS = 3_000L
+        private const val MIN_RETRY_CALL_BUDGET_MS = 1_500L
 
         private val SAFE_ENUM_TOKEN = Regex("^[A-Z][A-Z0-9_]{0,39}$")
 

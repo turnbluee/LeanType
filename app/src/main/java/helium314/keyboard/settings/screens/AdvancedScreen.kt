@@ -374,6 +374,7 @@ private fun createAdvancedSettings(context: Context) = listOfNotNull(
             helium314.keyboard.latin.ai.GeminiThinkingLevel.LOW -> ctx.getString(R.string.gemini_thinking_level_low)
             helium314.keyboard.latin.ai.GeminiThinkingLevel.MEDIUM -> ctx.getString(R.string.gemini_thinking_level_medium)
             helium314.keyboard.latin.ai.GeminiThinkingLevel.HIGH -> ctx.getString(R.string.gemini_thinking_level_high)
+            helium314.keyboard.latin.ai.GeminiThinkingLevel.XHIGH -> ctx.getString(R.string.gemini_thinking_level_xhigh)
         }
 
         val isSupported = capabilities.thinkingMode == helium314.keyboard.latin.ai.ThinkingSupportMode.THINKING_LEVEL

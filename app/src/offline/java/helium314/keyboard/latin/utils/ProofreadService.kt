@@ -170,6 +170,8 @@ class ProofreadService(private val context: Context) {
     fun getApiKey(): String? = null
     fun setApiKey(apiKey: String?) { /* No-op */ }
     fun hasApiKey(): Boolean = false
+    suspend fun testApiKey(): Result<String> = Result.failure(ProofreadException("Offline mode"))
+    suspend fun testSelectedModel(): Result<String> = Result.failure(ProofreadException("Offline mode"))
     fun getSecureSettings(): Map<String, Any?> = emptyMap()
     fun restoreSecureSettings(map: Map<String, Any?>) { /* No-op */ }
     fun clearSecureSettings() { /* No-op */ }

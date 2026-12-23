@@ -520,7 +520,11 @@ class Settings private constructor() : SharedPreferences.OnSharedPreferenceChang
         const val PREF_CLOUD_AI_MAX_TOKENS = "cloud_ai_max_tokens"
         const val PREF_GEMINI_THINKING_LEVEL = "gemini_thinking_level"
         const val PREF_GEMINI_PRESERVE_LEGACY_THINKING = "gemini_preserve_legacy_thinking"
+        const val PREF_GEMINI_MIGRATION_DONE = "gemini_migration_done"
         const val PREF_GEMINI_TEMPERATURE = "gemini_temperature"
+        const val PREF_GEMINI_TOP_K = "gemini_top_k"
+        const val PREF_GEMINI_TOP_P = "gemini_top_p"
+        const val PREF_GEMINI_TIMEOUT_SECONDS = "gemini_timeout_seconds"
         const val PREF_GEMINI_AUTO_RETRY = "gemini_auto_retry"
         const val PREF_GEMINI_DIAGNOSTICS_ENABLED = "gemini_diagnostics_enabled"
 

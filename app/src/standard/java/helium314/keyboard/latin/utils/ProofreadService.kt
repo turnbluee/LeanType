@@ -26,6 +26,7 @@ import helium314.keyboard.latin.ai.GeminiApiClient
 import helium314.keyboard.latin.ai.GeminiApiException
 import helium314.keyboard.latin.ai.GeminiDiagnosticsStore
 import helium314.keyboard.latin.ai.GeminiErrorFormatter
+import helium314.keyboard.latin.ai.GeminiKeyCheckStatus
 import helium314.keyboard.latin.ai.GeminiSettingsStore
 import helium314.keyboard.latin.ai.GeminiThinkingLevel
 import helium314.keyboard.latin.ai.ResolvedGeminiConfig
@@ -377,6 +378,10 @@ class ProofreadService(private val context: Context) {
      * Tests the API key by making a simple request.
      * @return Result with success message or error
      */
+    /**
+     * Tests API key validity via the non-billed `GET /v1beta/models?pageSize=1` endpoint.
+     * Distinguishes authentication failures from rate limits, server outages, and network timeouts.
+     */
     suspend fun testApiKey(): Result<String> = withContext(Dispatchers.IO) {
         val apiKey = getApiKey()
         if (apiKey.isNullOrBlank()) {
@@ -385,25 +390,57 @@ class ProofreadService(private val context: Context) {
             )
         }
 
+        val check = geminiApiClient.verifyApiKey(apiKey)
+        when (check.status) {
+            GeminiKeyCheckStatus.VALID -> Result.success(context.getString(R.string.gemini_api_key_valid))
+            GeminiKeyCheckStatus.INVALID_KEY -> {
+                Log.e("ProofreadService", "Gemini API key check failed [INVALID_KEY] http=${check.httpStatus}")
+                Result.failure(ProofreadException(context.getString(R.string.gemini_err_auth)))
+            }
+            GeminiKeyCheckStatus.QUOTA_OR_RATE_LIMIT -> {
+                Log.w("ProofreadService", "Gemini API key check hit rate limit [429]")
+                Result.success(context.getString(R.string.gemini_api_key_valid_rate_limited))
+            }
+            GeminiKeyCheckStatus.SERVER_UNAVAILABLE -> {
+                Log.w("ProofreadService", "Gemini API key check server unavailable http=${check.httpStatus}")
+                Result.failure(ProofreadException(context.getString(R.string.gemini_err_server, check.httpStatus ?: 503)))
+            }
+            GeminiKeyCheckStatus.NETWORK_OR_TIMEOUT -> {
+                Log.w("ProofreadService", "Gemini API key check network/timeout")
+                Result.failure(ProofreadException(context.getString(R.string.gemini_err_no_internet)))
+            }
+            GeminiKeyCheckStatus.UNKNOWN_ERROR -> {
+                Log.e("ProofreadService", "Gemini API key check failed http=${check.httpStatus}")
+                Result.failure(ProofreadException(context.getString(R.string.gemini_err_unknown, check.httpStatus?.toString() ?: "error")))
+            }
+        }
+    }
+
+    /**
+     * Tests generation on the currently selected Gemini model separately from API key validation.
+     */
+    suspend fun testSelectedModel(): Result<String> = withContext(Dispatchers.IO) {
+        val apiKey = getApiKey()
+        if (apiKey.isNullOrBlank()) {
+            return@withContext Result.failure(
+                ProofreadException(context.getString(R.string.proofread_no_api_key))
+            )
+        }
         val resolved = GeminiSettingsStore.resolveRequestConfig(context.prefs(), getModelName(), null)
-        val testConfig = resolved.copy(maxOutputTokens = 64)
-        val result = geminiApiClient.generateContent(
-            apiKey = apiKey,
-            prompt = "Say 'OK' if you can read this.",
-            config = testConfig,
-            showThinking = false
-        )
+        val result = geminiApiClient.testModelGeneration(apiKey, resolved)
         result.fold(
-            onSuccess = { Result.success(context.getString(R.string.gemini_api_key_valid)) },
+            onSuccess = { gen ->
+                Result.success(context.getString(R.string.gemini_model_test_success, gen.stats.model, gen.stats.durationMs))
+            },
             onFailure = { error ->
                 val userMsg = if (error is GeminiApiException) {
                     Log.e(
                         "ProofreadService",
-                        "API key test failed [${error.apiError.type}] http=${error.apiError.httpStatus} detail=${error.apiError.technicalDetail}"
+                        "Gemini model test failed [${error.apiError.type}] http=${error.apiError.httpStatus} detail=${error.apiError.technicalDetail}"
                     )
                     GeminiErrorFormatter.format(context, error.apiError)
                 } else {
-                    Log.e("ProofreadService", "API key test failed [${error.javaClass.simpleName}]")
+                    Log.e("ProofreadService", "Gemini model test failed [${error.javaClass.simpleName}]")
                     context.getString(R.string.gemini_err_unknown, "error")
                 }
                 Result.failure(ProofreadException(userMsg))
@@ -1145,22 +1182,25 @@ class ProofreadService(private val context: Context) {
         
         val AVAILABLE_MODELS = listOf(
             "gemini-helium",
+            "gemini-4-helium",
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.1-pro-preview",
+            "gemini-3-pro-preview",
+            "gemini-3-flash-preview",
             "gemini-2.5-flash",
             "gemini-2.5-pro",
             "gemini-flash-latest",
             "gemini-flash-lite-latest",
             "gemini-pro-latest",
-            "gemini-3.1-pro-preview",
-            "gemini-3.1-pro-preview-customtools",
-            "gemini-3-pro-preview",
-            "gemini-3-flash-preview",
-            "deep-research-pro-preview-12-2025",
             "gemma-3-27b-it",
             "gemma-3-12b-it",
-            "gemma-3-4b-it",
-            "gemma-3-1b-it",
-            "gemma-3n-e4b-it",
-            "gemma-3n-e2b-it"
+            "gemma-3-4b-it"
         )
         private const val DEFAULT_MODEL = "gemini-flash-latest"
         private fun getProofreadPrompt(text: String) = """You are an automated text proofreader. Your ONLY task is to fix spelling and grammar errors in the provided text.

@@ -50,9 +50,22 @@ import kotlin.collections.component2
 import kotlin.collections.set
 
 object AppUpgrade {
+    internal fun applyGeminiMigrationIfNeeded(prefs: android.content.SharedPreferences, existingVersionCode: Int) {
+        if (prefs.getBoolean(Settings.PREF_GEMINI_MIGRATION_DONE, false)) return
+        prefs.edit {
+            // Preserve legacy Gemini behavior (no thinkingConfig, legacy sampling) when upgrading
+            // an existing install (even with the same versionCode) until the user changes settings.
+            if (existingVersionCode > 0 && !prefs.contains(Settings.PREF_GEMINI_THINKING_LEVEL)) {
+                putBoolean(Settings.PREF_GEMINI_PRESERVE_LEGACY_THINKING, true)
+            }
+            putBoolean(Settings.PREF_GEMINI_MIGRATION_DONE, true)
+        }
+    }
+
     fun checkVersionUpgrade(context: Context) {
         val prefs = context.prefs()
         val oldVersion = prefs.getInt(Settings.PREF_VERSION_CODE, 0)
+        applyGeminiMigrationIfNeeded(prefs, oldVersion)
         if (oldVersion == BuildConfig.VERSION_CODE)
             return
         // clear extracted dictionaries, in case updated version contains newer ones
@@ -648,11 +661,6 @@ object AppUpgrade {
             if (prefs.getString(Settings.PREF_POPUP_KEYS_ORDER, null) == oldDefaultOrder) {
                 prefs.edit { remove(Settings.PREF_POPUP_KEYS_ORDER) }
             }
-        }
-        // Preserve legacy Gemini behavior (no thinkingConfig) when upgrading an existing install
-        // until the user explicitly chooses a Thinking Level.
-        if (oldVersion > 0 && !prefs.contains(Settings.PREF_GEMINI_THINKING_LEVEL)) {
-            prefs.edit { putBoolean(Settings.PREF_GEMINI_PRESERVE_LEGACY_THINKING, true) }
         }
         upgradeToolbarPrefs(prefs)
         LayoutUtilsCustom.onLayoutFileChanged() // just to be sure

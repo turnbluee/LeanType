@@ -559,6 +559,7 @@ private fun CustomAIKeyAdvancedSection(
         GeminiThinkingLevel.LOW -> context.getString(R.string.gemini_thinking_level_low)
         GeminiThinkingLevel.MEDIUM -> context.getString(R.string.gemini_thinking_level_medium)
         GeminiThinkingLevel.HIGH -> context.getString(R.string.gemini_thinking_level_high)
+        GeminiThinkingLevel.XHIGH -> context.getString(R.string.gemini_thinking_level_xhigh)
     }
 
     fun customThinkingLabel(setting: CustomThinkingLevelSetting): String = when (setting) {
@@ -569,6 +570,7 @@ private fun CustomAIKeyAdvancedSection(
         CustomThinkingLevelSetting.LOW -> context.getString(R.string.gemini_thinking_level_low)
         CustomThinkingLevelSetting.MEDIUM -> context.getString(R.string.gemini_thinking_level_medium)
         CustomThinkingLevelSetting.HIGH -> context.getString(R.string.gemini_thinking_level_high)
+        CustomThinkingLevelSetting.XHIGH -> context.getString(R.string.gemini_thinking_level_xhigh)
     }
 
     fun tempLabel(tempPref: String): String = when {
@@ -784,6 +786,7 @@ private fun CustomAIKeyAdvancedSection(
                     GeminiThinkingLevel.LOW -> CustomThinkingLevelSetting.LOW
                     GeminiThinkingLevel.MEDIUM -> CustomThinkingLevelSetting.MEDIUM
                     GeminiThinkingLevel.HIGH -> CustomThinkingLevelSetting.HIGH
+                    GeminiThinkingLevel.XHIGH -> CustomThinkingLevelSetting.XHIGH
                 }
                 add(thinkingLevelLabel(level) to customSetting)
             }

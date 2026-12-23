@@ -243,6 +243,9 @@ object Defaults {
     const val PREF_CLOUD_AI_MAX_TOKENS = 4096
     const val PREF_GEMINI_THINKING_LEVEL = "default"
     const val PREF_GEMINI_TEMPERATURE = "0.1"
+    const val PREF_GEMINI_TOP_K = "api_default"
+    const val PREF_GEMINI_TOP_P = "api_default"
+    const val PREF_GEMINI_TIMEOUT_SECONDS = 15
     const val PREF_GEMINI_AUTO_RETRY = false
     const val PREF_GEMINI_DIAGNOSTICS_ENABLED = false
     const val PREF_ENABLE_CLIPBOARD_HISTORY = true

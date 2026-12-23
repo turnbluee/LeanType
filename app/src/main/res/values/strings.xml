@@ -2506,6 +2506,7 @@ New dictionary:
     <string name="gemini_thinking_level_low">Low</string>
     <string name="gemini_thinking_level_medium">Medium</string>
     <string name="gemini_thinking_level_high">High</string>
+    <string name="gemini_thinking_level_xhigh">Extra High (XHigh)</string>
     <string name="gemini_thinking_budget_only_summary">Unavailable for %1$s (uses legacy thinkingBudget; thinkingConfig omitted)</string>
     <string name="gemini_thinking_unsupported_summary">Not supported by %1$s (thinkingConfig omitted safely)</string>
     <string name="gemini_temperature_title">Temperature</string>
@@ -2572,4 +2573,6 @@ New dictionary:
     <string name="gemini_err_max_tokens">Response truncated (token limit reached). Original text preserved.</string>
     <string name="gemini_err_incomplete_response">Incomplete Gemini response (%1$s). Original text preserved.</string>
     <string name="gemini_err_unknown">Gemini API error (%1$s).</string>
+    <string name="gemini_api_key_valid_rate_limited">API key is valid, but currently rate-limited (HTTP 429).</string>
+    <string name="gemini_model_test_success">Model %1$s responded OK in %2$d ms.</string>
 </resources>
