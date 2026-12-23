@@ -72,6 +72,22 @@ jobs:
           --tests helium314.keyboard.settings.BackupContentsTest
           --tests helium314.keyboard.settings.BackupPreferencesTest
 
+      - name: Print unit test summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          total = failed = skipped = 0
+          for p in sorted(glob.glob("app/build/test-results/testStandardRunTestsUnitTest/TEST-*.xml")):
+              r = ET.parse(p).getroot()
+              t = int(r.attrib.get("tests", 0))
+              f = int(r.attrib.get("failures", 0)) + int(r.attrib.get("errors", 0))
+              s = int(r.attrib.get("skipped", 0))
+              total += t; failed += f; skipped += s
+              print(f"{r.attrib.get('name')}: tests={t}, passed={t-f-s}, failed={f}, skipped={s}")
+          print(f"TOTAL: tests={total}, passed={total-failed-skipped}, failed={failed}, skipped={skipped}")
+          PY
+
       - name: Build LeanType Custom APK (standardCustom)
         run: ./gradlew assembleStandardCustom
 

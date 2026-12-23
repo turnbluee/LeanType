@@ -252,8 +252,8 @@ class BackupPreferencesTest {
         // Export via real backup filter & serializer
         val exported = prefs.all.filter { isInBackup(it.key, setOf(BackupCategory.GENERAL_SETTINGS)) }
         assertFalse(
-            "Diagnostics history must never be written to backups",
-            exported.containsKey(GeminiDiagnosticsStore.PREF_HISTORY_JSON)
+            exported.containsKey(GeminiDiagnosticsStore.PREF_HISTORY_JSON),
+            "Diagnostics history must never be written to backups"
         )
         assertFalse(exported.containsKey(GeminiDiagnosticsStore.PREF_LEGACY_LAST_STATS_JSON))
 
