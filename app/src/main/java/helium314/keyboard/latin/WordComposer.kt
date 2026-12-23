@@ -207,6 +207,9 @@ class WordComposer {
             Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE, false))
     }
 
+    val cursorPositionWithinWord: Int
+        get() = mCursorPositionWithinWord
+
     fun setCursorPositionWithinWord(posWithinWord: Int) {
         mCursorPositionWithinWord = posWithinWord
         // TODO: compute where that puts us inside the events.
